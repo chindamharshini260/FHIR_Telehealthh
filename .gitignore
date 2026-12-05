@@ -1,8 +1,14 @@
 node_modules/
+frontend/node_modules/
+backend/node_modules/
 
 .env
 .env.*
 !.env.example
+frontend/.env
+backend/.env
+!frontend/.env.example
+!backend/.env.example
 
 venv/
 ml-services/venv/
@@ -11,6 +17,7 @@ __pycache__/
 *.pyc
 
 dist/
+frontend/dist/
 backend/dist/
 
 ml-services/models/

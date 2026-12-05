@@ -1,0 +1,237 @@
+import bcrypt from "bcryptjs";
+import type {
+  Appointment,
+  ClinicalNote,
+  FHIRObservation,
+  HealthReading,
+  LabReport,
+  PatientCondition,
+  User,
+} from "./types.js";
+
+export const mockUsers: User[] = [
+  {
+    id: "patient-001",
+    name: "Demo Patient",
+    email: "patient@example.com",
+    password_hash: bcrypt.hashSync("password", 10),
+    role: "patient",
+    created_at: new Date().toISOString(),
+  },
+  {
+    id: "doctor-001",
+    name: "Dr. Sarah Smith",
+    email: "doctor@example.com",
+    password_hash: bcrypt.hashSync("password", 10),
+    role: "doctor",
+    created_at: new Date().toISOString(),
+  },
+  {
+    id: "doctor-002",
+    name: "Dr. Robert Chen",
+    email: "chen@example.com",
+    password_hash: bcrypt.hashSync("password", 10),
+    role: "doctor",
+    created_at: new Date().toISOString(),
+  },
+  {
+    id: "doctor-003",
+    name: "Dr. Test Doctor",
+    email: "doctor@test.com",
+    password_hash: bcrypt.hashSync("123456", 10),
+    role: "doctor",
+    created_at: new Date().toISOString(),
+  },
+  {
+    id: "admin-001",
+    name: "System Administrator",
+    email: "admin@test.com",
+    password_hash: bcrypt.hashSync("password", 10),
+    role: "admin",
+    created_at: new Date().toISOString(),
+  },
+  {
+    id: "lab-001",
+    name: "Maya Patel, CLS",
+    email: "lab@test.com",
+    password_hash: bcrypt.hashSync("password", 10),
+    role: "lab_technician",
+    created_at: new Date().toISOString(),
+  },
+  {
+    id: "patient-002",
+    name: "Rahul Kumar",
+    email: "rahul@example.com",
+    password_hash: bcrypt.hashSync("password", 10),
+    role: "patient",
+    created_at: new Date().toISOString(),
+  },
+];
+
+export const mockObservations: FHIRObservation[] = [];
+
+export const mockConditions: PatientCondition[] = [
+  {
+    id: "cond-1",
+    patient_id: "patient-001",
+    condition: "hypertension",
+    ml_profile: {
+      male: 0,
+      age: 45,
+      currentSmoker: 0,
+      cigsPerDay: 0,
+      BPMeds: 0,
+      diabetes: 0,
+      totChol: 195,
+      sysBP: 138,
+      diaBP: 88,
+      BMI: 24.5,
+      heartRate: 72,
+      glucose: 90,
+    },
+    created_at: new Date().toISOString(),
+  },
+  {
+    id: "cond-2",
+    patient_id: "patient-001",
+    condition: "diabetes",
+    ml_profile: null,
+    created_at: new Date().toISOString(),
+  },
+];
+
+export const mockReadings: HealthReading[] = [
+  {
+    id: "reading-1",
+    patient_id: "patient-001",
+    condition: "hypertension",
+    readings: { systolic: "128", diastolic: "82", heartRate: "70" },
+    recorded_at: new Date(Date.now() - 86400000 * 5).toISOString(),
+  },
+  {
+    id: "reading-2",
+    patient_id: "patient-001",
+    condition: "diabetes",
+    readings: { glucose: "118", hba1c: "6.1", weight: "68", height: "166", smoking_history: "never" },
+    recorded_at: new Date(Date.now() - 86400000 * 4).toISOString(),
+  },
+  {
+    id: "reading-3",
+    patient_id: "patient-001",
+    condition: "hypertension",
+    readings: { systolic: "134", diastolic: "86", heartRate: "72" },
+    recorded_at: new Date(Date.now() - 86400000 * 2).toISOString(),
+  },
+  {
+    id: "reading-4",
+    patient_id: "patient-001",
+    condition: "COPD",
+    readings: { spo2: "97", respiratoryRate: "17", heartRate: "74" },
+    recorded_at: new Date(Date.now() - 86400000 * 1).toISOString(),
+  },
+  {
+    id: "reading-5",
+    patient_id: "patient-001",
+    condition: "hypertension",
+    readings: { systolic: "136", diastolic: "88", heartRate: "75" },
+    recorded_at: new Date().toISOString(),
+  },
+  {
+    id: "reading-6",
+    patient_id: "patient-002",
+    condition: "diabetes",
+    readings: { glucose: "184", hba1c: "7.6", weight: "84", height: "175", smoking_history: "former" },
+    recorded_at: new Date(Date.now() - 3600000 * 5).toISOString(),
+  },
+];
+
+export const mockAppointments: Appointment[] = [
+  {
+    id: "apt-1",
+    patient_id: "patient-001",
+    doctor_id: "doctor-003",
+    appointment_date: new Date(Date.now() + 86400000 * 3).toISOString().slice(0, 16),
+    reason: "Hypertension follow-up consultation",
+    status: "approved",
+    created_at: new Date().toISOString(),
+  },
+  {
+    id: "apt-2",
+    patient_id: "patient-002",
+    doctor_id: "doctor-003",
+    appointment_date: new Date(Date.now() + 86400000 * 2).toISOString().slice(0, 16),
+    reason: "Glycemic review and HbA1c panel discussion",
+    status: "pending",
+    created_at: new Date().toISOString(),
+  },
+];
+
+export const mockClinicalNotes: ClinicalNote[] = [
+  {
+    id: "note-1",
+    patient_id: "patient-001",
+    doctor_id: "doctor-003",
+    doctor_name: "Dr. Test Doctor",
+    note: "Home blood pressure averages 134/86 mmHg over the last 7 days with stable resting pulse.",
+    recommendation:
+      "Continue low-sodium DASH meal plan, log morning and evening BP for 14 days, and complete lipid panel prior to follow-up.",
+    created_at: new Date(Date.now() - 86400000).toISOString(),
+  },
+];
+
+export const mockLabReports: LabReport[] = [
+  {
+    id: "lab-rep-1",
+    patient_id: "patient-001",
+    patient_name: "Demo Patient",
+    doctor_id: "doctor-003",
+    doctor_name: "Dr. Test Doctor",
+    test_name: "HbA1c & Fasting Lipid Panel",
+    test_category: "Endocrinology / Metabolic",
+    priority: "routine",
+    status: "pending",
+    notes: "Patient fasting 10 hours prior to venous draw.",
+    result_summary: null,
+    result_values: null,
+    report_file_name: null,
+    report_file_data: null,
+    requested_at: new Date(Date.now() - 3600000 * 18).toISOString(),
+    completed_at: null,
+  },
+  {
+    id: "lab-rep-2",
+    patient_id: "patient-002",
+    patient_name: "Rahul Kumar",
+    doctor_id: "doctor-003",
+    doctor_name: "Dr. Test Doctor",
+    test_name: "Comprehensive Metabolic Panel (CMP) + eGFR",
+    test_category: "Renal & Electrolytes",
+    priority: "urgent",
+    status: "in_progress",
+    notes: "Assess renal clearance and baseline serum creatinine.",
+    result_summary: null,
+    result_values: null,
+    report_file_name: null,
+    report_file_data: null,
+    requested_at: new Date(Date.now() - 3600000 * 8).toISOString(),
+    completed_at: null,
+  },
+  {
+    id: "lab-rep-3",
+    patient_id: "patient-001",
+    patient_name: "Demo Patient",
+    doctor_id: "doctor-001",
+    doctor_name: "Dr. Sarah Smith",
+    test_name: "Thyroid Stimulating Hormone (TSH, Free T4)",
+    test_category: "Endocrinology",
+    priority: "routine",
+    status: "completed",
+    notes: "Baseline thyroid screening.",
+    result_summary: "Within normal euthyroid reference limits.",
+    result_values: { TSH: "2.14 mIU/L", FreeT4: "1.18 ng/dL" },
+    report_file_name: "tsh_panel_patient_001.pdf",
+    report_file_data: null,
+    requested_at: new Date(Date.now() - 86400000 * 6).toISOString(),
+    completed_at: new Date(Date.now() - 86400000 * 5).toISOString(),
+  },
+];
