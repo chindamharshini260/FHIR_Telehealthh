@@ -1,219 +1,143 @@
-import { useEffect } from "react";
+
 import { useNavigate } from "react-router-dom";
 import {
-  ArrowRight,
-  FlaskConical,
-  HeartPulse,
-  ShieldCheck,
+  UserRound,
   Stethoscope,
-  UserCheck,
+  FlaskConical,
+  ShieldCheck,
+  ArrowRight,
 } from "lucide-react";
 import { BrandLogo } from "../components/BrandLogo";
-import { getRoleHomeRoute } from "../utils/clinical";
 
-const PORTALS = [
+const portals = [
   {
-    key: "patient",
-    title: "Patient Portal",
-    description:
-      "Track daily vitals, monitor personal health trends, review doctor notes, and book telehealth visits.",
-    cta: "Patient Sign In",
-    icon: UserCheck,
-    accentClass: "bg-[#EFF6FF] text-[#2563EB]",
+    role: "patient",
+    title: "Patient",
+    description: "Access your health records and monitor your daily vitals.",
+    icon: UserRound,
+    color: "bg-blue-50 text-blue-600",
   },
   {
-    key: "doctor",
-    title: "Doctor Workspace",
-    description:
-      "Review patient telemetry, run ML-assisted risk assessments, record clinical notes, and manage schedules.",
-    cta: "Doctor Sign In",
+    role: "doctor",
+    title: "Doctor",
+    description: "Manage patients, appointments and clinical records.",
     icon: Stethoscope,
-    accentClass: "bg-[#CCFBF1] text-[#0D9488]",
+    color: "bg-teal-50 text-teal-600",
   },
   {
-    key: "lab_technician",
+    role: "lab_technician",
     title: "Lab Technician",
-    description:
-      "Process diagnostic test requests, enter laboratory results, upload clinical reports, and update status.",
-    cta: "Lab Sign In",
+    description: "Manage diagnostic tests and laboratory reports.",
     icon: FlaskConical,
-    accentClass: "bg-[#EFF6FF] text-[#163B65]",
+    color: "bg-indigo-50 text-indigo-600",
   },
   {
-    key: "admin",
-    title: "Administration",
-    description:
-      "Verify clinical staff accounts, manage system roles, and oversee HL7 FHIR gateway readiness.",
-    cta: "Admin Sign In",
+    role: "admin",
+    title: "Administrator",
+    description: "Manage users, roles and platform activities.",
     icon: ShieldCheck,
-    accentClass: "bg-[#F8FAFC] text-[#163B65]",
+    color: "bg-sky-50 text-sky-600",
   },
 ];
 
 function LandingPage() {
   const navigate = useNavigate();
 
-  useEffect(() => {
-    try {
-      const user = JSON.parse(localStorage.getItem("loggedInUser") || "null");
-      if (user) {
-        navigate(getRoleHomeRoute(user.role));
-      }
-    } catch {
-      // Ignore invalid JSON
-    }
-  }, [navigate]);
-
   return (
-    <div className="min-h-screen bg-[#F8FAFC] text-[#1E293B] flex flex-col">
-      {/* Top Bar Contract: Brand — 4 concise links — 1 Primary Action */}
-      <header className="bg-white border-b border-[#E2E8F0] sticky top-0 z-20">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-8">
-          <a href="/" className="focus-visible:outline-2 focus-visible:outline-[#2563EB] rounded-lg">
-            <BrandLogo />
-          </a>
+    <div className="relative min-h-screen overflow-hidden bg-gradient-to-br from-[#EAF3FF] via-[#F8FBFF] to-[#E8F5FF] flex flex-col">
 
-          <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-[#64748B]">
-            <a href="#portals" className="hover:text-[#163B65] transition-colors whitespace-nowrap shrink-0">
-              Portals
-            </a>
-            <a href="#capabilities" className="hover:text-[#163B65] transition-colors whitespace-nowrap shrink-0">
-              Monitoring
-            </a>
-            <a href="#standards" className="hover:text-[#163B65] transition-colors whitespace-nowrap shrink-0">
-              FHIR R4
-            </a>
-            <a href="#support" className="hover:text-[#163B65] transition-colors whitespace-nowrap shrink-0">
-              Registration
-            </a>
-          </nav>
+      {/* Background Decorations */}
+      <div className="absolute -top-32 -left-32 w-96 h-96 rounded-full bg-blue-300/20 blur-3xl pointer-events-none" />
+      <div className="absolute top-1/3 -right-32 w-96 h-96 rounded-full bg-cyan-300/20 blur-3xl pointer-events-none" />
+      <div className="absolute bottom-0 left-1/3 w-80 h-80 rounded-full bg-indigo-200/20 blur-3xl pointer-events-none" />
 
-          <div className="shrink-0">
-            <button
-              type="button"
-              onClick={() => navigate("/login")}
-              className="rounded-lg bg-[#2563EB] px-4 py-2 text-sm font-semibold text-white hover:bg-[#1D4ED8] transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB]"
-            >
-              Sign In
-            </button>
-          </div>
-        </div>
-      </header>
+      {/* Header */}
+      <header className="relative z-10 bg-white/85 backdrop-blur-xl border-b border-blue-100 shadow-sm">
+  <div className="max-w-7xl mx-auto px-6 py-4 flex items-center justify-center">
+    <BrandLogo />
+  </div>
+</header>
 
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-12 lg:py-16">
-        {/* Hero Statement */}
-        <section className="max-w-3xl">
-          <p className="text-xs font-semibold tracking-wider text-[#0D9488] uppercase">
-            Remote Vital Monitoring &amp; Risk Stratification
-          </p>
-          <h1 className="mt-3 text-3xl sm:text-4xl lg:text-5xl font-bold text-[#163B65] leading-tight [text-wrap:balance]">
-            Connected care built on standardized clinical data.
-          </h1>
-          <p className="mt-4 text-base sm:text-lg text-[#64748B] leading-relaxed max-w-2xl">
-            Unify patient vital tracking, physician clinical decision support, diagnostic laboratory reporting, and HL7 FHIR R4 interoperability in one clear workspace.
-          </p>
-        </section>
+      {/* Main Content */}
+      <main className="relative z-10 flex-1 flex items-center justify-center px-5 py-12">
 
-        {/* Portal Grid */}
-        <section id="portals" className="mt-10">
-          <div className="flex items-baseline justify-between mb-5">
-            <h2 className="text-lg font-semibold text-[#163B65]">Select Role Portal</h2>
-            <span className="text-xs text-[#64748B]">Role-protected access</span>
+        <div className="w-full max-w-7xl mx-auto">
+
+          {/* Welcome Heading */}
+          <div className="text-center mb-12">
+
+            <span className="inline-flex items-center rounded-full border border-blue-200 bg-white/70 px-4 py-2 text-xs font-semibold tracking-widest text-blue-600 uppercase shadow-sm">
+              Smart Connected Healthcare
+            </span>
+
+            <h1 className="mt-6 text-4xl sm:text-5xl font-extrabold tracking-tight text-[#163B65]">
+              Welcome to{" "}
+              <span className="bg-gradient-to-r from-blue-600 via-indigo-600 to-cyan-600 bg-clip-text text-transparent">
+                FHIR Telehealth
+              </span>
+            </h1>
+
+            <p className="mt-4 text-base sm:text-lg text-slate-500">
+              Your health, connected. Choose your portal to get started.
+            </p>
+
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5">
-            {PORTALS.map((portal) => {
+          {/* Role Login Cards */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
+
+            {portals.map((portal) => {
               const Icon = portal.icon;
+
               return (
                 <div
-                  key={portal.key}
-                  className="bg-white rounded-xl border border-[#E2E8F0] p-6 flex flex-col justify-between transition-shadow duration-150 hover:shadow-md"
+                  key={portal.role}
+                  className="group bg-white/95 backdrop-blur-sm border border-white rounded-2xl p-6 shadow-md hover:shadow-xl hover:-translate-y-1 hover:border-blue-200 transition-all duration-300 flex flex-col min-h-[260px]"
                 >
-                  <div>
-                    <div
-                      className={`h-11 w-11 rounded-lg flex items-center justify-center ${portal.accentClass}`}
-                    >
-                      <Icon className="h-5 w-5" />
-                    </div>
-                    <h3 className="mt-4 text-base font-bold text-[#163B65]">
-                      {portal.title}
-                    </h3>
-                    <p className="mt-2 text-sm text-[#64748B] leading-relaxed">
-                      {portal.description}
-                    </p>
+                  {/* Icon */}
+                  <div
+                    className={`w-14 h-14 rounded-xl flex items-center justify-center ${portal.color} group-hover:scale-105 transition-transform duration-200`}
+                  >
+                    <Icon size={27} strokeWidth={1.8} />
                   </div>
 
+                  {/* Card Content */}
+                  <h2 className="mt-5 text-xl font-bold text-[#163B65]">
+                    {portal.title}
+                  </h2>
+
+                  <p className="mt-2 text-sm text-slate-500 leading-6 flex-1">
+                    {portal.description}
+                  </p>
+
+                  {/* Login Button */}
                   <button
                     type="button"
-                    onClick={() => navigate(`/login?role=${portal.key}`)}
-                    className="mt-6 w-full inline-flex items-center justify-center gap-2 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-4 py-2.5 text-sm font-semibold text-[#163B65] hover:bg-[#EFF6FF] hover:border-[#BFDBFE] hover:text-[#2563EB] transition-colors whitespace-nowrap"
+                    onClick={() => navigate(`/login?role=${portal.role}`)}
+                    className="mt-6 w-full flex items-center justify-center gap-2 bg-[#2563EB] hover:bg-[#1D4ED8] text-white font-semibold text-sm py-3 rounded-xl shadow-sm hover:shadow-md transition-all duration-200"
                   >
-                    <span>{portal.cta}</span>
-                    <ArrowRight className="h-4 w-4" />
+                    Continue to Login
+                    <ArrowRight size={17} />
                   </button>
+
                 </div>
               );
             })}
-          </div>
-        </section>
 
-        {/* Clinical Capabilities Overview */}
-        <section
-          id="capabilities"
-          className="mt-12 grid grid-cols-1 md:grid-cols-3 gap-6 bg-white rounded-xl border border-[#E2E8F0] p-6 sm:p-8"
-        >
-          <div id="standards">
-            <div className="flex items-center gap-2 text-sm font-semibold text-[#163B65]">
-              <HeartPulse className="h-4 w-4 text-[#2563EB]" />
-              <span>Continuous Chronic Care</span>
-            </div>
-            <p className="mt-2 text-sm text-[#64748B] leading-relaxed">
-              Supports hypertension, diabetes, COPD, heart disease, asthma, CKD, obesity, and thyroid tracking with structured FHIR Observations.
+          </div>
+
+          {/* Footer */}
+          <div className="mt-12 text-center">
+            <p className="text-sm text-slate-400 font-medium">
+              FHIR Telehealth Platform
+            </p>
+            <p className="mt-1 text-xs text-slate-400">
+              Connected Healthcare • Secure Role-Based Access
             </p>
           </div>
 
-          <div>
-            <div className="flex items-center gap-2 text-sm font-semibold text-[#163B65]">
-              <Stethoscope className="h-4 w-4 text-[#0D9488]" />
-              <span>Evidence-Based Risk Triage</span>
-            </div>
-            <p className="mt-2 text-sm text-[#64748B] leading-relaxed">
-              Assists physicians with calibrated machine learning models for cardiovascular, hypertension, and diabetes risk stratification.
-            </p>
-          </div>
-
-          <div id="support">
-            <div className="flex items-center gap-2 text-sm font-semibold text-[#163B65]">
-              <UserCheck className="h-4 w-4 text-[#2563EB]" />
-              <span>New Patient Registration</span>
-            </div>
-            <p className="mt-2 text-sm text-[#64748B] leading-relaxed">
-              Patients can create a personal monitoring account at any time to record vitals and request appointments.
-            </p>
-            <button
-              type="button"
-              onClick={() => navigate("/signup")}
-              className="mt-3 text-sm font-semibold text-[#2563EB] hover:text-[#1D4ED8] inline-flex items-center gap-1"
-            >
-              <span>Create Patient Account</span>
-              <ArrowRight className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        </section>
-      </main>
-
-      <footer className="border-t border-[#E2E8F0] bg-white py-5">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-wrap items-center justify-between gap-4 text-xs text-[#64748B]">
-          <span>FHIR Telehealth Clinical Platform</span>
-          <div className="flex items-center gap-2">
-            <span>HL7 FHIR R4</span>
-            <span aria-hidden="true">·</span>
-            <span>Role-Based Access</span>
-            <span aria-hidden="true">·</span>
-            <span>Clinical Decision Support</span>
-          </div>
         </div>
-      </footer>
+      </main>
     </div>
   );
 }
