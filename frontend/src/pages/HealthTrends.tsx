@@ -14,7 +14,7 @@ import {
 import { AppShell } from "../layouts/AppShell";
 import { useAuth } from "../context/AuthContext";
 import { getConditionName, getRoleHomeRoute } from "../utils/clinical";
-import { apiFetch } from "../services/api";
+import { apiFetch, parseJsonResponse } from "../services/api";
 
 type HealthReading = {
   id: string;
@@ -89,7 +89,7 @@ function HealthTrends() {
     }
 
     apiFetch(`/api/health-readings/${encodeURIComponent(user.id)}`)
-      .then((res) => (res.ok ? res.json() : []))
+      .then((res) => (res.ok ? parseJsonResponse(res) : []))
       .then((data) => setHistory(data))
       .catch((err) => console.error("Error fetching trends:", err))
       .finally(() => setLoading(false));

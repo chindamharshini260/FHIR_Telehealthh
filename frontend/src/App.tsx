@@ -14,7 +14,6 @@ import HealthTrends from "./pages/HealthTrends";
 import Appointments from "./pages/Appointments";
 import DoctorDashboard from "./pages/DoctorDashboard";
 import DoctorAppointments from "./pages/DoctorAppointments";
-import LabDashboard from "./pages/LabDashboard";
 import AdminDashboard from "./pages/AdminDashboard";
 
 function App() {
@@ -40,9 +39,6 @@ function App() {
             {/* Doctor Portal */}
             <Route path="/doctor" element={<DoctorDashboard />} />
             <Route path="/doctor/appointments" element={<DoctorAppointments />} />
-
-            {/* Lab Technician Portal */}
-            <Route path="/lab" element={<LabDashboard />} />
 
             {/* Admin Portal */}
             <Route path="/admin" element={<AdminDashboard />} />

@@ -6,7 +6,7 @@ import { StatusBadge } from "../components/StatusBadge";
 import { useAuth } from "../context/AuthContext";
 import { useToast } from "../context/ToastContext";
 import { getRoleHomeRoute } from "../utils/clinical";
-import { apiFetch } from "../services/api";
+import { apiFetch, parseJsonResponse } from "../services/api";
 
 type Appointment = {
   id: string;
@@ -45,7 +45,7 @@ function DoctorAppointments() {
     try {
       const res = await apiFetch(`/api/appointments/doctor/${encodeURIComponent(doctorId)}`);
       if (res.ok) {
-        setAppointments(await res.json());
+        setAppointments(await parseJsonResponse(res));
       }
     } catch (error) {
       console.error("Appointment fetch error:", error);
@@ -63,7 +63,7 @@ function DoctorAppointments() {
         body: JSON.stringify({ status }),
       });
 
-      const data = await response.json();
+      const data = await parseJsonResponse(response);
       if (!response.ok) {
         showToast(data.message || "Failed to update appointment.", "error");
         return;

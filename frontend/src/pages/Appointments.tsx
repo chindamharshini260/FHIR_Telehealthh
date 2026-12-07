@@ -7,7 +7,7 @@ import { StatusBadge } from "../components/StatusBadge";
 import { useAuth } from "../context/AuthContext";
 import { useToast } from "../context/ToastContext";
 import { getRoleHomeRoute } from "../utils/clinical";
-import { apiFetch } from "../services/api";
+import { apiFetch, parseJsonResponse } from "../services/api";
 
 type Doctor = {
   id: string;
@@ -60,7 +60,7 @@ function Appointments() {
   const fetchDoctors = async () => {
     try {
       const res = await apiFetch("/api/doctors");
-      if (res.ok) setDoctors(await res.json());
+      if (res.ok) setDoctors(await parseJsonResponse(res));
     } catch (error) {
       console.error("Doctor fetch error:", error);
     }
@@ -69,7 +69,7 @@ function Appointments() {
   const fetchAppointments = async (patientId: string) => {
     try {
       const res = await apiFetch(`/api/appointments/patient/${encodeURIComponent(patientId)}`);
-      if (res.ok) setAppointments(await res.json());
+      if (res.ok) setAppointments(await parseJsonResponse(res));
     } catch (error) {
       console.error("Appointment fetch error:", error);
     }
@@ -96,7 +96,7 @@ function Appointments() {
         }),
       });
 
-      const data = await response.json();
+      const data = await parseJsonResponse(response);
       if (!response.ok) {
         showToast(data.message || "Failed to request appointment.", "error");
         return;

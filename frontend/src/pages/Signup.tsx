@@ -5,7 +5,7 @@ import { ArrowLeft, Eye, EyeOff, Lock, Mail, User } from "lucide-react";
 import { BrandLogo } from "../components/BrandLogo";
 import { useAuth } from "../context/AuthContext";
 import { useToast } from "../context/ToastContext";
-import { apiFetch } from "../services/api";
+import { apiFetch, parseJsonResponse } from "../services/api";
 
 function Signup() {
   const navigate = useNavigate();
@@ -47,7 +47,7 @@ function Signup() {
         body: JSON.stringify({ name: name.trim(), email: email.trim(), password }),
       });
 
-      const data = await response.json();
+      const data = await parseJsonResponse(response);
 
       if (!response.ok) {
         setErrorMessage(data.message || "Signup failed.");

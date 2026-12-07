@@ -25,7 +25,7 @@ import {
   getConditionName,
   getRoleHomeRoute,
 } from "../utils/clinical";
-import { apiFetch } from "../services/api";
+import { apiFetch, parseJsonResponse } from "../services/api";
 
 function HealthMonitoring() {
   const navigate = useNavigate();
@@ -141,7 +141,7 @@ function HealthMonitoring() {
         body: JSON.stringify({ patientId, condition, readings: reading }),
       });
 
-      const data = await response.json();
+      const data = await parseJsonResponse(response);
       if (!response.ok) {
         showToast(data.message || "Unable to save health reading.", "error");
         return;
@@ -215,7 +215,16 @@ function HealthMonitoring() {
       }
 
       setReadings((prev) => ({ ...prev, [condition]: {} }));
-      showToast(`${getConditionName(condition)} reading saved & synced to FHIR.`, "success");
+      const riskLevel = data?.reading?.risk_level;
+      const riskSuffix = riskLevel
+        ? riskLevel === "Incomplete"
+          ? " (Status: Incomplete measurements)"
+          : ` (Risk: ${riskLevel})`
+        : "";
+      showToast(
+        `${getConditionName(condition)} reading saved & synced to FHIR.${riskSuffix}`,
+        riskLevel === "High" ? "info" : "success"
+      );
     } catch (error) {
       console.error("Health reading save error:", error);
       showToast("Unable to save health reading.", "error");

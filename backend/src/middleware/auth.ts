@@ -1,11 +1,32 @@
 import crypto from "crypto";
+import fs from "fs";
+import path from "path";
 import type { NextFunction, Request, Response } from "express";
 import { LEGACY_ID_MAP, toValidUuid } from "../config/db.js";
 import type { UserRole } from "../models/types.js";
 
-const EPHEMERAL_SECRET = crypto.randomBytes(32).toString("hex");
 const SESSION_COOKIE_NAME = "fhir_session";
 const TOKEN_TTL_MS = 1000 * 60 * 60 * 24;
+const SECRET_FILE = path.resolve(process.cwd(), ".auth_secret");
+
+function loadOrCreateDevSecret(): string {
+  if (process.env.AUTH_SECRET) {
+    return process.env.AUTH_SECRET;
+  }
+  try {
+    if (fs.existsSync(SECRET_FILE)) {
+      const existing = fs.readFileSync(SECRET_FILE, "utf8").trim();
+      if (existing.length >= 32) return existing;
+    }
+    const generated = crypto.randomBytes(32).toString("hex");
+    fs.writeFileSync(SECRET_FILE, generated, { mode: 0o600 });
+    return generated;
+  } catch {
+    return crypto.randomBytes(32).toString("hex");
+  }
+}
+
+const RUNTIME_SECRET = loadOrCreateDevSecret();
 
 export interface AuthSessionUser {
   id: string;
@@ -21,7 +42,7 @@ export interface AuthenticatedRequest extends Request {
 }
 
 function getSigningSecret(): string {
-  return process.env.AUTH_SECRET || EPHEMERAL_SECRET;
+  return process.env.AUTH_SECRET || RUNTIME_SECRET;
 }
 
 function base64UrlEncode(input: Buffer | string): string {
@@ -73,7 +94,12 @@ export function verifyAuthToken(token: string): AuthSessionUser | null {
       return null;
     }
     const payload = JSON.parse(base64UrlDecode(encodedPayload)) as AuthSessionUser;
-    if (!payload.id || !payload.role || !payload.exp || Date.now() > payload.exp) {
+    if (
+      !payload.id ||
+      (payload.role !== "patient" && payload.role !== "doctor" && payload.role !== "admin") ||
+      !payload.exp ||
+      Date.now() > payload.exp
+    ) {
       return null;
     }
     return payload;

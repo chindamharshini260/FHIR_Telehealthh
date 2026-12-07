@@ -4,6 +4,7 @@ type Variant =
   | "low"
   | "moderate"
   | "high"
+  | "incomplete"
   | "approved"
   | "pending"
   | "in_progress"

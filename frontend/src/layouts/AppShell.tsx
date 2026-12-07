@@ -6,7 +6,6 @@ import {
   Bell,
   Calendar,
   ClipboardList,
-  FlaskConical,
   HeartPulse,
   LayoutDashboard,
   LogOut,
@@ -18,7 +17,7 @@ import {
 } from "lucide-react";
 import { BrandLogo } from "../components/BrandLogo";
 import { useAuth } from "../context/AuthContext";
-import { apiFetch } from "../services/api";
+import { apiFetch, parseJsonResponse } from "../services/api";
 
 interface NotificationItem {
   id: string;
@@ -62,7 +61,7 @@ export function AppShell({ title, subtitle, action, children }: AppShellProps) {
     if (!user?.id) return;
     let active = true;
     apiFetch("/api/notifications")
-      .then((res) => (res.ok ? res.json() : []))
+      .then((res) => (res.ok ? parseJsonResponse(res) : []))
       .then((data) => {
         if (active && Array.isArray(data)) {
           setNotifications(data);
@@ -90,10 +89,6 @@ export function AppShell({ title, subtitle, action, children }: AppShellProps) {
           { label: "Patient Overview", path: "/doctor", icon: Users },
           { label: "Appointments", path: "/doctor/appointments", icon: Calendar },
         ]
-      : role === "lab_technician"
-      ? [
-          { label: "Lab Requests & Reports", path: "/lab", icon: FlaskConical },
-        ]
       : role === "admin"
       ? [
           { label: "Platform Overview", path: "/admin", icon: ShieldCheck },
@@ -110,8 +105,6 @@ export function AppShell({ title, subtitle, action, children }: AppShellProps) {
   const roleLabel =
     role === "doctor"
       ? "Doctor"
-      : role === "lab_technician"
-      ? "Lab Technician"
       : role === "admin"
       ? "Administrator"
       : "Patient";

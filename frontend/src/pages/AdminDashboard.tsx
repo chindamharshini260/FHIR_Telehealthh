@@ -7,7 +7,7 @@ import { StatusBadge } from "../components/StatusBadge";
 import { useAuth } from "../context/AuthContext";
 import { useToast } from "../context/ToastContext";
 import { getRoleHomeRoute } from "../utils/clinical";
-import { apiFetch } from "../services/api";
+import { apiFetch, parseJsonResponse } from "../services/api";
 
 type UserSummary = {
   id: string;
@@ -53,7 +53,7 @@ function AdminDashboard() {
     try {
       const res = await apiFetch("/api/admin/users");
       if (res.ok) {
-        setUsers(await res.json());
+        setUsers(await parseJsonResponse(res));
       }
     } catch (err) {
       console.error("Admin data fetch error:", err);
@@ -76,12 +76,12 @@ function AdminDashboard() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ name: name.trim(), email: email.trim(), role, password }),
       });
-      const data = await res.json();
+      const data = await parseJsonResponse(res);
       if (!res.ok) {
         showToast(data.message || "Failed to add user.", "error");
         return;
       }
-      showToast(`Created ${role.replace("_", " ")} account for ${name}.`, "success");
+      showToast(`Created ${role} account for ${name}.`, "success");
       setModalOpen(false);
       setName("");
       setEmail("");
@@ -99,7 +99,7 @@ function AdminDashboard() {
   );
 
   const doctorCount = users.filter((u) => u.role === "doctor").length;
-  const labCount = users.filter((u) => u.role === "lab_technician").length;
+  const adminCount = users.filter((u) => u.role === "admin").length;
   const patientCount = users.filter((u) => u.role === "patient").length;
 
   return (
@@ -127,19 +127,19 @@ function AdminDashboard() {
         </div>
 
         <div className="bg-white rounded-xl border border-[#E2E8F0] p-5">
-          <span className="text-xs font-medium text-[#64748B]">Lab Technicians</span>
-          <div className="mt-2 text-2xl font-bold text-[#163B65] font-mono tabular-nums">
-            {labCount}
-          </div>
-          <p className="mt-1 text-xs text-[#64748B]">Diagnostic staff</p>
-        </div>
-
-        <div className="bg-white rounded-xl border border-[#E2E8F0] p-5">
           <span className="text-xs font-medium text-[#64748B]">Registered Patients</span>
           <div className="mt-2 text-2xl font-bold text-[#163B65] font-mono tabular-nums">
             {patientCount}
           </div>
           <p className="mt-1 text-xs text-[#64748B]">Active portal members</p>
+        </div>
+
+        <div className="bg-white rounded-xl border border-[#E2E8F0] p-5">
+          <span className="text-xs font-medium text-[#64748B]">Platform Administrators</span>
+          <div className="mt-2 text-2xl font-bold text-[#163B65] font-mono tabular-nums">
+            {adminCount}
+          </div>
+          <p className="mt-1 text-xs text-[#64748B]">System governance accounts</p>
         </div>
 
         <div className="bg-white rounded-xl border border-[#E2E8F0] p-5">
@@ -157,14 +157,13 @@ function AdminDashboard() {
         <div className="px-6 py-4 border-b border-[#E2E8F0] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
             <h2 className="text-base font-bold text-[#163B65]">Platform Accounts &amp; Roles</h2>
-            <p className="text-xs text-[#64748B]">Authorized clinicians, lab personnel, and patients</p>
+            <p className="text-xs text-[#64748B]">Authorized clinicians, administrators, and patients</p>
           </div>
 
           <div className="flex items-center gap-1 p-1 bg-[#F8FAFC] rounded-lg border border-[#E2E8F0] overflow-x-auto">
             {[
               { key: "all", label: "All" },
               { key: "doctor", label: "Doctors" },
-              { key: "lab_technician", label: "Lab Staff" },
               { key: "patient", label: "Patients" },
               { key: "admin", label: "Admins" },
             ].map((tab) => (
@@ -271,7 +270,6 @@ function AdminDashboard() {
                   className="w-full rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-sm"
                 >
                   <option value="doctor">Doctor</option>
-                  <option value="lab_technician">Lab Technician</option>
                   <option value="patient">Patient</option>
                   <option value="admin">Administrator</option>
                 </select>

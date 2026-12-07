@@ -1,6 +1,6 @@
 import type { PatientDemographics } from "../services/profileService";
 
-export type RiskLevel = "Low" | "Moderate" | "High" | "Monitoring";
+export type RiskLevel = "Low" | "Moderate" | "High" | "Incomplete" | "Monitoring";
 
 export const CONDITION_META: Record<
   string,
@@ -128,6 +128,17 @@ export function getVitalUnit(key: string): string {
   return VITAL_UNITS[key] || "";
 }
 
+function safeNum(val: unknown): number | null {
+  if (val === undefined || val === null || typeof val === "boolean") return null;
+  if (typeof val === "string" && val.trim() === "") return null;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * Null-safe fallback risk evaluator aligned with the backend/Python clinical engines.
+ * Never treats empty strings as 0 and treats 120/80 mmHg as Low risk.
+ */
 export function evaluateRecordRisk(
   conditionRaw: string,
   readings: Record<string, string | number>
@@ -135,72 +146,143 @@ export function evaluateRecordRisk(
   const condition = conditionRaw.toLowerCase().trim();
   const r = readings || {};
 
-  if (condition === "hypertension" || condition === "general") {
-    const sys = Number(r.systolic);
-    const dia = Number(r.diastolic);
-    if (sys >= 140 || dia >= 90) return "High";
-    if (sys >= 130 || dia >= 80) return "Moderate";
+  if (condition === "hypertension") {
+    const sys = safeNum(r.systolic);
+    const dia = safeNum(r.diastolic);
+    if (sys === null || dia === null) return "Incomplete";
+    if (sys >= 140 || sys < 90 || dia >= 90 || dia < 55) return "High";
+    if (sys >= 130 || dia >= 85) return "Moderate";
     return "Low";
   }
 
   if (condition === "diabetes") {
-    const glucose = Number(r.glucose);
-    const hba1c = Number(r.hba1c || 0);
-    if (glucose >= 200 || hba1c >= 6.5) return "High";
-    if (glucose >= 140 || hba1c >= 5.7) return "Moderate";
+    const glucose = safeNum(r.glucose);
+    const hba1c = safeNum(r.hba1c);
+    if (glucose === null && hba1c === null) return "Incomplete";
+    if ((glucose !== null && (glucose >= 200 || glucose < 70)) || (hba1c !== null && hba1c >= 6.5)) {
+      return "High";
+    }
+    if ((glucose !== null && glucose >= 140) || (hba1c !== null && hba1c >= 5.7)) {
+      return "Moderate";
+    }
     return "Low";
   }
 
   if (condition === "copd") {
-    const spo2 = Number(r.spo2);
-    const resp = Number(r.respiratoryRate);
-    if (spo2 < 92 || resp > 24) return "High";
-    if (spo2 < 95 || resp > 20) return "Moderate";
-    return "Low";
-  }
-
-  if (condition === "heart_disease") {
-    const sys = Number(r.systolic);
-    const dia = Number(r.diastolic);
-    const spo2 = Number(r.spo2);
-    if (sys >= 140 || dia >= 90 || spo2 < 92) return "High";
-    if (sys >= 130 || dia >= 80 || spo2 < 95) return "Moderate";
+    const spo2 = safeNum(r.spo2);
+    const resp = safeNum(r.respiratoryRate);
+    const hr = safeNum(r.heartRate);
+    if (spo2 === null) return "Incomplete";
+    if (spo2 < 90 || (resp !== null && (resp > 24 || resp < 10)) || (hr !== null && (hr > 120 || hr < 45))) {
+      return "High";
+    }
+    if (spo2 <= 94 || (resp !== null && resp > 20) || (hr !== null && hr > 100)) {
+      return "Moderate";
+    }
     return "Low";
   }
 
   if (condition === "asthma") {
-    const spo2 = Number(r.spo2);
-    const resp = Number(r.respiratoryRate);
-    const peak = Number(r.peakFlow);
-    if (spo2 < 92 || resp > 24 || peak < 250) return "High";
-    if (spo2 < 95 || resp > 20 || peak < 350) return "Moderate";
+    const spo2 = safeNum(r.spo2);
+    const resp = safeNum(r.respiratoryRate);
+    const peak = safeNum(r.peakFlow);
+    if (spo2 === null && peak === null && resp === null) return "Incomplete";
+    if (
+      (spo2 !== null && spo2 < 92) ||
+      (resp !== null && resp > 24) ||
+      (peak !== null && peak < 250)
+    ) {
+      return "High";
+    }
+    if (
+      (spo2 !== null && spo2 <= 94) ||
+      (resp !== null && resp > 20) ||
+      (peak !== null && peak < 350)
+    ) {
+      return "Moderate";
+    }
     return "Low";
   }
 
   if (condition === "ckd") {
-    const cr = Number(r.creatinine);
-    const egfr = Number(r.egfr);
-    const sys = Number(r.systolic);
-    if (cr >= 3 || egfr < 30 || sys >= 160) return "High";
-    if (cr >= 1.5 || egfr < 60 || sys >= 140) return "Moderate";
+    const cr = safeNum(r.creatinine);
+    const egfr = safeNum(r.egfr);
+    const sys = safeNum(r.systolic);
+    if (cr === null && egfr === null) return "Incomplete";
+    if ((cr !== null && cr >= 3.0) || (egfr !== null && egfr < 30) || (sys !== null && sys >= 160)) {
+      return "High";
+    }
+    if ((cr !== null && cr > 1.3) || (egfr !== null && egfr < 60) || (sys !== null && sys >= 135)) {
+      return "Moderate";
+    }
     return "Low";
   }
 
   if (condition === "obesity") {
-    const bmi = Number(r.bmi);
-    if (bmi >= 40) return "High";
-    if (bmi >= 30) return "Moderate";
+    let bmi = safeNum(r.bmi);
+    const w = safeNum(r.weight);
+    const h = safeNum(r.height);
+    if (bmi === null && w !== null && h !== null && h > 0) {
+      bmi = Number((w / Math.pow(h / 100, 2)).toFixed(1));
+    }
+    if (bmi === null) return "Incomplete";
+    if (bmi >= 35) return "High";
+    if (bmi >= 30 || bmi < 18.5) return "Moderate";
     return "Low";
   }
 
   if (condition === "thyroid") {
-    const tsh = Number(r.tsh);
-    if (tsh < 0.1 || tsh > 10) return "High";
+    const tsh = safeNum(r.tsh);
+    if (tsh === null) return "Incomplete";
+    if (tsh < 0.1 || tsh > 10.0) return "High";
     if (tsh < 0.4 || tsh > 4.5) return "Moderate";
     return "Low";
   }
 
+  // heart_disease daily telemetry, general, or other
+  const sys = safeNum(r.systolic);
+  const dia = safeNum(r.diastolic);
+  const hr = safeNum(r.heartRate);
+  const spo2 = safeNum(r.spo2);
+  const glucose = safeNum(r.glucose);
+  if ([sys, dia, hr, spo2, glucose].every((v) => v === null)) return "Incomplete";
+
+  if (
+    (sys !== null && (sys >= 140 || sys < 90)) ||
+    (dia !== null && (dia >= 90 || dia < 55)) ||
+    (hr !== null && (hr > 110 || hr < 45)) ||
+    (spo2 !== null && spo2 < 92) ||
+    (glucose !== null && (glucose >= 200 || glucose < 70))
+  ) {
+    return "High";
+  }
+  if (
+    (sys !== null && sys >= 130) ||
+    (dia !== null && dia >= 85) ||
+    (hr !== null && (hr > 100 || hr < 50)) ||
+    (spo2 !== null && spo2 <= 94) ||
+    (glucose !== null && glucose >= 140)
+  ) {
+    return "Moderate";
+  }
   return "Low";
+}
+
+export function resolveReadingRisk(record: {
+  condition: string;
+  readings: Record<string, string | number>;
+  risk_level?: string | null;
+}): RiskLevel {
+  const backendRisk = record.risk_level;
+  if (
+    backendRisk === "Low" ||
+    backendRisk === "Moderate" ||
+    backendRisk === "High" ||
+    backendRisk === "Incomplete"
+  ) {
+    return backendRisk;
+  }
+  return evaluateRecordRisk(record.condition, record.readings);
 }
 
 export function getPatientFriendlyRecommendations(
@@ -216,6 +298,9 @@ export function getPatientFriendlyRecommendations(
   } else if (risk === "Moderate") {
     base.push("One or more readings are mildly elevated. Re-check your vitals after 15 minutes of quiet rest.");
     base.push("Keep logging daily measurements so your care team can monitor your trend.");
+  } else if (risk === "Incomplete") {
+    base.push("Your latest entry is missing one or more required vitals for a full condition risk score.");
+    base.push("Log the complete set of measurements in Health Monitoring for accurate assessment.");
   } else if (risk === "Monitoring") {
     base.push("Add your first health reading to establish a personal monitoring baseline.");
   } else {
@@ -242,7 +327,6 @@ export function getRoleHomeRoute(
   const normalized = (role || "").toLowerCase().trim();
   if (normalized === "doctor") return "/doctor";
   if (normalized === "admin") return "/admin";
-  if (normalized === "lab_technician" || normalized === "lab") return "/lab";
   return onboardingCompleted ? "/dashboard" : "/onboarding";
 }
 
@@ -257,12 +341,13 @@ function computeBmi(
   heightCm?: number | string | null,
   explicitBmi?: number | string | null
 ): number | null {
-  if (explicitBmi !== undefined && explicitBmi !== null && explicitBmi !== "" && Number(explicitBmi) > 0) {
-    return Number(Number(explicitBmi).toFixed(1));
+  const explicit = safeNum(explicitBmi);
+  if (explicit !== null && explicit > 0) {
+    return Number(explicit.toFixed(1));
   }
-  const w = Number(weightKg);
-  const h = Number(heightCm);
-  if (w > 0 && h > 0) {
+  const w = safeNum(weightKg);
+  const h = safeNum(heightCm);
+  if (w !== null && h !== null && w > 0 && h > 0) {
     const hm = h / 100;
     return Number((w / (hm * hm)).toFixed(1));
   }
@@ -275,38 +360,39 @@ export function checkDiabetesMlReadiness(
   readings: Array<{ condition: string; readings: Record<string, any> }>,
   conditions: string[]
 ): MlReadinessCheck {
-  const latestWithGlucose = readings.find((r) => r.readings?.glucose !== undefined && r.readings?.glucose !== "");
-  const latestWithHba1c = readings.find((r) => r.readings?.hba1c !== undefined && r.readings?.hba1c !== "");
-  const latestWithWeight = readings.find((r) => r.readings?.weight !== undefined && r.readings?.weight !== "");
-  const latestWithHeight = readings.find((r) => r.readings?.height !== undefined && r.readings?.height !== "");
-  const latestWithBmi = readings.find((r) => r.readings?.bmi !== undefined && r.readings?.bmi !== "");
-  const latestWithBp = readings.find((r) => r.readings?.systolic !== undefined && r.readings?.systolic !== "");
+  const latestWithGlucose = readings.find((r) => safeNum(r.readings?.glucose) !== null);
+  const latestWithHba1c = readings.find((r) => safeNum(r.readings?.hba1c) !== null);
+  const latestWithWeight = readings.find((r) => safeNum(r.readings?.weight) !== null);
+  const latestWithHeight = readings.find((r) => safeNum(r.readings?.height) !== null);
+  const latestWithBmi = readings.find((r) => safeNum(r.readings?.bmi) !== null);
+  const latestWithBp = readings.find((r) => safeNum(r.readings?.systolic) !== null);
   const latestWithSmoking = readings.find((r) => r.readings?.smoking_history);
 
-  const age = demographics?.age;
+  const age = safeNum(demographics?.age);
   const sex = demographics?.biological_sex;
   const bmi = computeBmi(
     latestWithWeight?.readings?.weight ?? demographics?.weight_kg,
     latestWithHeight?.readings?.height ?? demographics?.height_cm,
     latestWithBmi?.readings?.bmi
   );
-  const glucose = latestWithGlucose?.readings?.glucose;
-  const hba1c = latestWithHba1c?.readings?.hba1c;
+  const glucose = safeNum(latestWithGlucose?.readings?.glucose);
+  const hba1c = safeNum(latestWithHba1c?.readings?.hba1c);
 
   const missing: string[] = [];
-  if (!age || Number(age) <= 0) missing.push("Age (in Health Profile)");
+  if (age === null || age <= 0) missing.push("Age (in Health Profile)");
   if (!sex || (sex !== "Male" && sex !== "Female")) missing.push("Biological Sex (Male/Female)");
-  if (!glucose) missing.push("Blood Glucose reading (mg/dL)");
-  if (!hba1c) missing.push("HbA1c reading (%)");
-  if (!bmi) missing.push("Height & Weight or BMI");
+  if (glucose === null) missing.push("Blood Glucose reading (mg/dL)");
+  if (hba1c === null) missing.push("HbA1c reading (%)");
+  if (bmi === null) missing.push("Height & Weight or BMI");
 
   if (missing.length > 0) {
     return { ready: false, missing };
   }
 
   const lowerConds = conditions.map((c) => c.toLowerCase());
+  const latestSys = safeNum(latestWithBp?.readings?.systolic);
   const hasHypertension =
-    lowerConds.includes("hypertension") || Number(latestWithBp?.readings?.systolic || 0) >= 140 ? 1 : 0;
+    lowerConds.includes("hypertension") || (latestSys !== null && latestSys >= 140) ? 1 : 0;
   const hasHeartDisease = lowerConds.includes("heart_disease") ? 1 : 0;
 
   return {
@@ -315,7 +401,7 @@ export function checkDiabetesMlReadiness(
     payload: {
       patientId,
       gender: sex,
-      age: Number(age),
+      age,
       hypertension: hasHypertension,
       heart_disease: hasHeartDisease,
       smoking_history:
@@ -323,8 +409,8 @@ export function checkDiabetesMlReadiness(
         demographics?.smoking_history ||
         "No Info",
       bmi,
-      HbA1c_level: Number(hba1c),
-      blood_glucose_level: Number(glucose),
+      HbA1c_level: hba1c,
+      blood_glucose_level: glucose,
     },
   };
 }
@@ -337,20 +423,17 @@ export function checkHypertensionMlReadiness(
   conditions: string[]
 ): MlReadinessCheck {
   const latestBp = readings.find(
-    (r) =>
-      r.readings?.systolic !== undefined &&
-      r.readings?.systolic !== "" &&
-      r.readings?.diastolic !== undefined &&
-      r.readings?.diastolic !== ""
+    (r) => safeNum(r.readings?.systolic) !== null && safeNum(r.readings?.diastolic) !== null
   );
-  const latestHr = readings.find((r) => r.readings?.heartRate !== undefined && r.readings?.heartRate !== "");
-  const latestGlucose = readings.find((r) => r.readings?.glucose !== undefined && r.readings?.glucose !== "");
-  const latestBmiRec = readings.find((r) => r.readings?.bmi !== undefined && r.readings?.bmi !== "");
+  const latestHr = readings.find((r) => safeNum(r.readings?.heartRate) !== null);
+  const latestGlucose = readings.find((r) => safeNum(r.readings?.glucose) !== null);
+  const latestBmiRec = readings.find((r) => safeNum(r.readings?.bmi) !== null);
 
-  const age = mlProfile?.age ?? demographics?.age;
+  const age = safeNum(mlProfile?.age) ?? safeNum(demographics?.age);
+  const mlMale = safeNum(mlProfile?.male);
   const male =
-    mlProfile?.male !== undefined && mlProfile?.male !== ""
-      ? Number(mlProfile.male)
+    mlMale !== null
+      ? mlMale
       : demographics?.biological_sex === "Male"
       ? 1
       : demographics?.biological_sex === "Female"
@@ -362,22 +445,22 @@ export function checkHypertensionMlReadiness(
     demographics?.height_cm,
     mlProfile?.BMI ?? latestBmiRec?.readings?.bmi
   );
-  const sysBP = latestBp?.readings?.systolic;
-  const diaBP = latestBp?.readings?.diastolic;
-  const heartRate = latestHr?.readings?.heartRate;
-  const totChol = mlProfile?.totChol;
-  const glucose = mlProfile?.glucose ?? latestGlucose?.readings?.glucose;
+  const sysBP = safeNum(latestBp?.readings?.systolic);
+  const diaBP = safeNum(latestBp?.readings?.diastolic);
+  const heartRate = safeNum(latestHr?.readings?.heartRate);
+  const totChol = safeNum(mlProfile?.totChol);
+  const glucose = safeNum(mlProfile?.glucose) ?? safeNum(latestGlucose?.readings?.glucose);
 
   const missing: string[] = [];
-  if (!sysBP || !diaBP) missing.push("Systolic & Diastolic Blood Pressure reading");
-  if (!heartRate) missing.push("Heart Rate reading (BPM)");
-  if (!age) missing.push("Age (in Health Profile)");
+  if (sysBP === null || diaBP === null) missing.push("Systolic & Diastolic Blood Pressure reading");
+  if (heartRate === null) missing.push("Heart Rate reading (BPM)");
+  if (age === null) missing.push("Age (in Health Profile)");
   if (male === null) missing.push("Biological Sex (Male/Female)");
-  if (!bmi) missing.push("Height & Weight or BMI");
-  if (totChol === undefined || totChol === null || totChol === "") {
+  if (bmi === null) missing.push("Height & Weight or BMI");
+  if (totChol === null) {
     missing.push("Total Cholesterol baseline (in Hypertension Profile)");
   }
-  if (glucose === undefined || glucose === null || glucose === "") {
+  if (glucose === null) {
     missing.push("Baseline or latest Blood Glucose (mg/dL)");
   }
 
@@ -387,8 +470,8 @@ export function checkHypertensionMlReadiness(
 
   const lowerConds = conditions.map((c) => c.toLowerCase());
   const currentSmoker =
-    mlProfile?.currentSmoker !== undefined
-      ? Number(mlProfile.currentSmoker)
+    safeNum(mlProfile?.currentSmoker) !== null
+      ? safeNum(mlProfile?.currentSmoker)!
       : demographics?.smoking_history === "current"
       ? 1
       : 0;
@@ -399,17 +482,84 @@ export function checkHypertensionMlReadiness(
     payload: {
       patientId,
       male,
-      age: Number(age),
+      age,
       currentSmoker,
-      cigsPerDay: Number(mlProfile?.cigsPerDay ?? (currentSmoker === 1 ? 5 : 0)),
-      BPMeds: Number(mlProfile?.BPMeds ?? 0),
-      diabetes: Number(mlProfile?.diabetes ?? (lowerConds.includes("diabetes") ? 1 : 0)),
-      totChol: Number(totChol),
-      sysBP: Number(sysBP),
-      diaBP: Number(diaBP),
+      cigsPerDay: safeNum(mlProfile?.cigsPerDay) ?? (currentSmoker === 1 ? 5 : 0),
+      BPMeds: safeNum(mlProfile?.BPMeds) ?? 0,
+      diabetes: safeNum(mlProfile?.diabetes) ?? (lowerConds.includes("diabetes") ? 1 : 0),
+      totChol,
+      sysBP,
+      diaBP,
       BMI: bmi,
-      heartRate: Number(heartRate),
-      glucose: Number(glucose),
+      heartRate,
+      glucose,
+    },
+  };
+}
+
+export function checkHeartDiseaseUciReadiness(
+  patientId: string,
+  demographics: PatientDemographics | undefined,
+  readings: Record<string, any>
+): MlReadinessCheck {
+  const age = safeNum(readings.age) ?? safeNum(demographics?.age);
+  const sex =
+    safeNum(readings.sex) ??
+    (demographics?.biological_sex === "Male"
+      ? 1
+      : demographics?.biological_sex === "Female"
+      ? 0
+      : null);
+  const cp = safeNum(readings.cp);
+  const trestbps = safeNum(readings.trestbps) ?? safeNum(readings.systolic);
+  const chol = safeNum(readings.chol);
+  const fbs = safeNum(readings.fbs);
+  const restecg = safeNum(readings.restecg);
+  // Stress-test max HR (thalach) must NOT be fabricated from resting heartRate
+  const thalach = safeNum(readings.thalach);
+  const exang = safeNum(readings.exang);
+  const oldpeak = safeNum(readings.oldpeak);
+  const slope = safeNum(readings.slope);
+  const ca = safeNum(readings.ca);
+  const thal = safeNum(readings.thal);
+
+  const missing: string[] = [];
+  if (age === null) missing.push("Age");
+  if (sex === null) missing.push("Sex");
+  if (cp === null) missing.push("Chest Pain Type (cp 1-4)");
+  if (trestbps === null) missing.push("Resting BP (trestbps)");
+  if (chol === null) missing.push("Serum Cholesterol (chol)");
+  if (fbs === null) missing.push("Fasting Blood Sugar >120 (fbs 0/1)");
+  if (restecg === null) missing.push("Resting ECG (0-2)");
+  if (thalach === null) missing.push("Exercise Max Heart Rate (thalach)");
+  if (exang === null) missing.push("Exercise-Induced Angina (exang 0/1)");
+  if (oldpeak === null) missing.push("ST Depression (oldpeak)");
+  if (slope === null) missing.push("ST Slope (1-3)");
+  if (ca === null) missing.push("Major Vessels Fluoroscopy (ca 0-3)");
+  if (thal === null) missing.push("Thalassemia Test (thal 3/6/7)");
+
+  if (missing.length > 0) {
+    return { ready: false, missing };
+  }
+
+  return {
+    ready: true,
+    missing: [],
+    payload: {
+      patientId,
+      age,
+      sex,
+      cp,
+      trestbps,
+      chol,
+      fbs,
+      restecg,
+      thalach,
+      exang,
+      oldpeak,
+      slope,
+      ca,
+      thal,
     },
   };
 }

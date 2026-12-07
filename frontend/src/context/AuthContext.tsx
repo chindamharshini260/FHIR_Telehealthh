@@ -6,7 +6,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { apiFetch, registerTokenGetter } from "../services/api";
+import { apiFetch, parseJsonResponse, registerTokenGetter } from "../services/api";
 
 export interface AuthUser {
   id: string;
@@ -55,7 +55,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       const res = await apiFetch("/api/auth/me");
       if (res.ok) {
-        const data = await res.json();
+        const data = await parseJsonResponse(res);
         setUser(data.user || null);
         setOnboardingCompleted(Boolean(data.onboardingCompleted));
       } else {

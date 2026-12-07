@@ -7,7 +7,7 @@ import { BrandLogo } from "../components/BrandLogo";
 import { useAuth } from "../context/AuthContext";
 import { useToast } from "../context/ToastContext";
 import { getRoleHomeRoute } from "../utils/clinical";
-import { apiFetch } from "../services/api";
+import { apiFetch, parseJsonResponse } from "../services/api";
 
 function Login() {
   const navigate = useNavigate();
@@ -23,9 +23,12 @@ function Login() {
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
 
-  // Forgot password inline mode
+  // 2-step Forgot password flow
   const [forgotMode, setForgotMode] = useState(false);
   const [resetEmail, setResetEmail] = useState("");
+  const [resetCodeSent, setResetCodeSent] = useState(false);
+  const [devResetHint, setDevResetHint] = useState("");
+  const [resetCode, setResetCode] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmNewPassword, setConfirmNewPassword] = useState("");
   const [resetting, setResetting] = useState(false);
@@ -35,8 +38,6 @@ function Login() {
       ? "Doctor Workspace"
       : portalHint === "admin"
       ? "Administrator Console"
-      : portalHint === "lab_technician"
-      ? "Lab Technician Portal"
       : portalHint === "patient"
       ? "Patient Portal"
       : "Secure Healthcare Sign In";
@@ -58,7 +59,7 @@ function Login() {
         body: JSON.stringify({ email: email.trim(), password }),
       });
 
-      const data = await response.json();
+      const data = await parseJsonResponse(response);
 
       if (!response.ok) {
         setErrorMessage(data.message || "Invalid email or password.");
@@ -79,12 +80,42 @@ function Login() {
     }
   };
 
+  const handleRequestCode = async (e: FormEvent) => {
+    e.preventDefault();
+    setErrorMessage("");
+    if (!resetEmail.trim()) {
+      setErrorMessage("Enter your registered account email.");
+      return;
+    }
+
+    setResetting(true);
+    try {
+      const response = await apiFetch("/api/auth/forgot-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: resetEmail.trim() }),
+      });
+      const data = await parseJsonResponse(response);
+      if (!response.ok) {
+        setErrorMessage(data.message || "Unable to issue verification code.");
+        return;
+      }
+      setResetCodeSent(true);
+      setDevResetHint(data.devResetCode || "");
+      showToast(data.message || "Verification code sent.", "info");
+    } catch {
+      setErrorMessage("Unable to reach server.");
+    } finally {
+      setResetting(false);
+    }
+  };
+
   const handleResetPassword = async (e: FormEvent) => {
     e.preventDefault();
     setErrorMessage("");
 
-    if (!resetEmail.trim() || !newPassword) {
-      setErrorMessage("Enter your account email and a new password.");
+    if (!resetEmail.trim() || !resetCode.trim() || !newPassword) {
+      setErrorMessage("Enter your email, verification code, and new password.");
       return;
     }
     if (newPassword !== confirmNewPassword) {
@@ -97,9 +128,13 @@ function Login() {
       const response = await apiFetch("/api/auth/reset-password", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: resetEmail.trim(), newPassword }),
+        body: JSON.stringify({
+          email: resetEmail.trim(),
+          resetCode: resetCode.trim(),
+          newPassword,
+        }),
       });
-      const data = await response.json();
+      const data = await parseJsonResponse(response);
 
       if (!response.ok) {
         setErrorMessage(data.message || "Unable to update password.");
@@ -109,6 +144,9 @@ function Login() {
       showToast(data.message || "Password updated successfully.", "success");
       setEmail(resetEmail.trim());
       setPassword("");
+      setResetCode("");
+      setDevResetHint("");
+      setResetCodeSent(false);
       setNewPassword("");
       setConfirmNewPassword("");
       setForgotMode(false);
@@ -154,7 +192,7 @@ function Login() {
                 Remote vital monitoring &amp; clinical risk insight
               </h1>
               <p className="mt-3 text-sm text-[#64748B] leading-relaxed">
-                Sign in with your assigned clinical, laboratory, administrative, or patient credentials to enter your dedicated workspace.
+                Sign in with your assigned clinical, administrative, or patient credentials to enter your dedicated workspace.
               </p>
             </div>
 
@@ -221,6 +259,9 @@ function Login() {
                         onClick={() => {
                           setErrorMessage("");
                           setResetEmail(email);
+                          setResetCodeSent(false);
+                          setDevResetHint("");
+                          setResetCode("");
                           setForgotMode(true);
                         }}
                         className="text-xs font-semibold text-[#2563EB] hover:text-[#1D4ED8]"
@@ -283,16 +324,16 @@ function Login() {
                   </button>
                 </div>
               </>
-            ) : (
+            ) : !resetCodeSent ? (
               <>
                 <div>
                   <h2 className="text-2xl font-bold text-[#163B65]">Reset password</h2>
                   <p className="mt-1 text-sm text-[#64748B]">
-                    Enter your registered email and choose a new password.
+                    Enter your registered email to receive a 6-digit verification code.
                   </p>
                 </div>
 
-                <form onSubmit={handleResetPassword} className="mt-6 space-y-4">
+                <form onSubmit={handleRequestCode} className="mt-6 space-y-4">
                   <div>
                     <label
                       htmlFor="reset-email"
@@ -307,6 +348,70 @@ function Login() {
                       value={resetEmail}
                       onChange={(e) => setResetEmail(e.target.value)}
                       className="w-full rounded-lg border border-[#E2E8F0] bg-white px-3.5 py-2.5 text-sm text-[#1E293B] focus:outline-none focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/15"
+                    />
+                  </div>
+
+                  {errorMessage && (
+                    <div
+                      role="alert"
+                      className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3.5 py-2.5 text-xs font-medium text-[#DC2626]"
+                    >
+                      {errorMessage}
+                    </div>
+                  )}
+
+                  <div className="flex items-center gap-3 pt-1">
+                    <button
+                      type="submit"
+                      disabled={resetting}
+                      className="flex-1 rounded-lg bg-[#2563EB] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-60 transition-colors"
+                    >
+                      {resetting ? "Sending..." : "Send Verification Code"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setErrorMessage("");
+                        setForgotMode(false);
+                      }}
+                      className="rounded-lg border border-[#E2E8F0] bg-white px-4 py-2.5 text-sm font-medium text-[#1E293B] hover:bg-[#F8FAFC]"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </form>
+              </>
+            ) : (
+              <>
+                <div>
+                  <h2 className="text-2xl font-bold text-[#163B65]">Verify &amp; update</h2>
+                  <p className="mt-1 text-sm text-[#64748B]">
+                    Enter the verification code issued for <span className="font-medium text-[#163B65]">{resetEmail}</span>.
+                  </p>
+                </div>
+
+                {devResetHint && (
+                  <div className="mt-4 rounded-lg border border-[#BFDBFE] bg-[#EFF6FF] px-3.5 py-2.5 text-xs text-[#163B65]">
+                    Development preview verification code:{" "}
+                    <strong className="font-mono">{devResetHint}</strong>
+                  </div>
+                )}
+
+                <form onSubmit={handleResetPassword} className="mt-5 space-y-4">
+                  <div>
+                    <label
+                      htmlFor="reset-code"
+                      className="block text-sm font-medium text-[#1E293B] mb-1.5"
+                    >
+                      Verification Code
+                    </label>
+                    <input
+                      id="reset-code"
+                      type="text"
+                      placeholder="6-digit code"
+                      value={resetCode}
+                      onChange={(e) => setResetCode(e.target.value)}
+                      className="w-full rounded-lg border border-[#E2E8F0] bg-white px-3.5 py-2.5 text-sm font-mono text-[#1E293B] focus:outline-none focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/15"
                     />
                   </div>
 
@@ -365,6 +470,7 @@ function Login() {
                       type="button"
                       onClick={() => {
                         setErrorMessage("");
+                        setResetCodeSent(false);
                         setForgotMode(false);
                       }}
                       className="rounded-lg border border-[#E2E8F0] bg-white px-4 py-2.5 text-sm font-medium text-[#1E293B] hover:bg-[#F8FAFC]"

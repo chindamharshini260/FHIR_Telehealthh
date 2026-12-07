@@ -7,17 +7,22 @@
     "build": "vite build --config frontend/vite.config.ts",
     "preview": "vite preview --config frontend/vite.config.ts",
     "start": "tsx server.ts",
+    "migrate:pg-to-sqlite": "tsx backend/src/scripts/migratePgToSqlite.ts",
     "lint": "npm --prefix frontend run lint && npm --prefix backend run lint"
   },
+  "trustedDependencies": [
+    "better-sqlite3"
+  ],
   "dependencies": {
     "@tailwindcss/vite": "^4.3.5",
+    "@types/better-sqlite3": "^9.6.0",
     "axios": "^1.20.0",
     "bcryptjs": "^3.0.2",
+    "better-sqlite3": "^13.2.0",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
     "lucide-react": "^1.88.0",
-    "pg": "^8.13.1",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "react-router-dom": "^7.1.5",
@@ -29,7 +34,6 @@
     "@types/cors": "^2.8.17",
     "@types/express": "^4.17.21",
     "@types/node": "^22.13.1",
-    "@types/pg": "^8.11.11",
     "@types/react": "^19.0.8",
     "@types/react-dom": "^19.0.3",
     "@vitejs/plugin-react": "^4.3.4",

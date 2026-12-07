@@ -1,8 +1,15 @@
+import crypto from "crypto";
 import type { Response } from "express";
-import { normalizePatientIdForQuery, pool, useMockDb } from "../config/db.js";
+import { getDb, normalizePatientIdForQuery, parseJsonColumn } from "../config/db.js";
 import { idsMatch, type AuthenticatedRequest } from "../middleware/auth.js";
-import { mockObservations } from "../models/mockStore.js";
-import type { FHIRObservation } from "../models/types.js";
+
+function hydrateObservation(row: any) {
+  if (!row) return row;
+  return {
+    ...row,
+    fhir_resource: parseJsonColumn(row.fhir_resource, {}),
+  };
+}
 
 export async function createObservation(req: AuthenticatedRequest, res: Response) {
   try {
@@ -29,35 +36,32 @@ export async function createObservation(req: AuthenticatedRequest, res: Response
       return res.status(403).json({ message: "Access denied: patient reference mismatch" });
     }
 
-    if (!useMockDb && pool) {
-      try {
-        const pgPatientId = normalizePatientIdForQuery(patientId);
-        const result = await pool.query(
-          `INSERT INTO fhir_observations (patient_id, resource_type, fhir_resource)
-           VALUES ($1::uuid, $2, $3::jsonb) RETURNING *`,
-          [pgPatientId, observation.resourceType, JSON.stringify(observation)]
-        );
-        return res.status(201).json({
-          message: "FHIR resource stored successfully",
-          observation: result.rows[0],
-        });
-      } catch (err) {
-        console.warn("PG observation insert failed, fallback to mock:", err);
-      }
+    const db = getDb();
+    const normPatient = normalizePatientIdForQuery(patientId);
+    const patientRow = db
+      .prepare("SELECT id FROM users WHERE (id = ? OR id = ?) AND role = 'patient' LIMIT 1")
+      .get(patientId, normPatient) as { id: string } | undefined;
+
+    if (!patientRow) {
+      return res.status(404).json({ message: "Referenced patient account not found" });
     }
 
-    const newRecord: FHIRObservation = {
-      id: `obs-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
-      patient_id: patientId,
-      resource_type: observation.resourceType,
-      fhir_resource: observation,
-      created_at: new Date().toISOString(),
-    };
-    mockObservations.unshift(newRecord);
+    const id = crypto.randomUUID();
+    const createdAt = new Date().toISOString();
+    const serialized = JSON.stringify(observation);
+
+    db.prepare(
+      `INSERT INTO fhir_observations (id, patient_id, resource_type, fhir_resource, created_at)
+       VALUES (?, ?, ?, ?, ?)`
+    ).run(id, patientRow.id, String(observation.resourceType), serialized, createdAt);
+
+    const inserted = db
+      .prepare("SELECT id, patient_id, resource_type, fhir_resource, created_at FROM fhir_observations WHERE id = ?")
+      .get(id);
 
     return res.status(201).json({
       message: "FHIR resource stored successfully",
-      observation: newRecord,
+      observation: hydrateObservation(inserted),
     });
   } catch (error) {
     console.error("FHIR observation storage error:", error);
@@ -68,34 +72,30 @@ export async function createObservation(req: AuthenticatedRequest, res: Response
 export async function getObservations(req: AuthenticatedRequest, res: Response) {
   try {
     const requester = req.authUser!;
-    if (!useMockDb && pool) {
-      try {
-        if (requester.role === "patient") {
-          const normalized = normalizePatientIdForQuery(requester.id);
-          const result = await pool.query(
-            `SELECT id, patient_id, resource_type, fhir_resource, created_at
-             FROM fhir_observations
-             WHERE patient_id::text = $1 OR patient_id::text = $2
-             ORDER BY created_at DESC`,
-            [requester.id, normalized]
-          );
-          return res.json(result.rows);
-        }
-        const result = await pool.query(
-          `SELECT id, patient_id, resource_type, fhir_resource, created_at
-           FROM fhir_observations ORDER BY created_at DESC`
-        );
-        return res.json(result.rows);
-      } catch (err) {
-        console.warn("PG observation fetch failed, using mock:", err);
-      }
-    }
+    const db = getDb();
 
     if (requester.role === "patient") {
-      return res.json(mockObservations.filter((o) => idsMatch(requester.id, o.patient_id)));
+      const normalized = normalizePatientIdForQuery(requester.id);
+      const rows = db
+        .prepare(
+          `SELECT id, patient_id, resource_type, fhir_resource, created_at
+           FROM fhir_observations
+           WHERE patient_id = ? OR patient_id = ?
+           ORDER BY created_at DESC`
+        )
+        .all(requester.id, normalized);
+      return res.json(rows.map(hydrateObservation));
     }
 
-    return res.json(mockObservations);
+    const rows = db
+      .prepare(
+        `SELECT id, patient_id, resource_type, fhir_resource, created_at
+         FROM fhir_observations
+         ORDER BY created_at DESC`
+      )
+      .all();
+
+    return res.json(rows.map(hydrateObservation));
   } catch (error) {
     console.error("FHIR observations fetch error:", error);
     return res.status(500).json({ message: "Failed to fetch FHIR observations" });

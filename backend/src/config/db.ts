@@ -1,5 +1,7 @@
 import bcrypt from "bcryptjs";
-import { Pool } from "pg";
+import Database from "better-sqlite3";
+import fs from "fs";
+import path from "path";
 import { env } from "./env.js";
 
 export const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -10,7 +12,6 @@ export const DEMO_DOCTOR_ID = "d0000002-0000-0000-0000-000000000001";
 export const DEMO_DOCTOR_2_ID = "d0000002-0000-0000-0000-000000000002";
 export const DEMO_DOCTOR_3_ID = "8f325b75-def6-464c-89a0-e6b693b31bff";
 export const DEMO_ADMIN_ID = "d0000003-0000-0000-0000-000000000001";
-export const DEMO_LAB_ID = "d0000004-0000-0000-0000-000000000001";
 
 export const LEGACY_ID_MAP: Record<string, string> = {
   "patient-001": DEMO_PATIENT_ID,
@@ -19,7 +20,6 @@ export const LEGACY_ID_MAP: Record<string, string> = {
   "doctor-002": DEMO_DOCTOR_2_ID,
   "doctor-003": DEMO_DOCTOR_3_ID,
   "admin-001": DEMO_ADMIN_ID,
-  "lab-001": DEMO_LAB_ID,
 };
 
 export function toValidUuid(rawId: unknown): string | null {
@@ -31,264 +31,533 @@ export function toValidUuid(rawId: unknown): string | null {
 }
 
 export function normalizePatientIdForQuery(rawId: string): string {
-  return toValidUuid(rawId) || rawId;
+  const trimmed = String(rawId || "").trim();
+  return LEGACY_ID_MAP[trimmed] || toValidUuid(trimmed) || trimmed;
 }
 
-let pool: Pool | null = null;
-let useMockDb = false;
-
-if (env.databaseUrl) {
-  try {
-    pool = new Pool({
-      connectionString: env.databaseUrl,
-      connectionTimeoutMillis: 4000,
-    });
-    pool.on("error", (err) => {
-      console.warn("[Database] Idle client error, switching to mock store:", err);
-      useMockDb = true;
-    });
-  } catch (err) {
-    console.warn("[Database] Failed to init PG pool, falling back to mock:", err);
-    useMockDb = true;
+export function parseJsonColumn<T>(raw: unknown, fallback: T): T {
+  if (raw === null || raw === undefined || raw === "") return fallback;
+  if (typeof raw === "object") return raw as T;
+  if (typeof raw === "string") {
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      return fallback;
+    }
   }
-} else {
-  useMockDb = true;
-  console.log("[Database] DATABASE_URL not set — running with in-memory database mock");
+  return fallback;
 }
 
-export { pool, useMockDb };
+let dbInstance: Database.Database | null = null;
 
-export async function ensureExtraTables(): Promise<void> {
-  if (useMockDb || !pool) return;
-  try {
-    await pool.query(`
-      CREATE EXTENSION IF NOT EXISTS pgcrypto;
+export function getDb(): Database.Database {
+  if (!dbInstance) {
+    throw new Error("SQLite database has not been initialized. Call initializeDatabase() first.");
+  }
+  return dbInstance;
+}
 
-      CREATE TABLE IF NOT EXISTS users (
-        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        name TEXT NOT NULL,
-        email TEXT UNIQUE NOT NULL,
-        password_hash TEXT NOT NULL,
-        role TEXT NOT NULL DEFAULT 'patient',
-        created_at TIMESTAMPTZ DEFAULT NOW()
-      );
+export function runInTransaction<T>(fn: (db: Database.Database) => T): T {
+  const db = getDb();
+  const tx = db.transaction(() => fn(db));
+  return tx();
+}
 
-      CREATE TABLE IF NOT EXISTS patient_profiles (
-        patient_id TEXT PRIMARY KEY,
-        onboarding_completed BOOLEAN NOT NULL DEFAULT FALSE,
-        has_no_diagnosed_conditions BOOLEAN NOT NULL DEFAULT FALSE,
-        demographics JSONB NOT NULL DEFAULT '{}'::jsonb,
-        general_notes TEXT,
-        updated_at TIMESTAMPTZ DEFAULT NOW()
-      );
+export function closeDatabase(): void {
+  if (dbInstance) {
+    dbInstance.close();
+    dbInstance = null;
+  }
+}
 
-      CREATE TABLE IF NOT EXISTS patient_conditions (
-        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        patient_id UUID NOT NULL,
-        condition TEXT NOT NULL,
-        ml_profile JSONB,
-        source TEXT NOT NULL DEFAULT 'patient_reported',
-        verification_status TEXT NOT NULL DEFAULT 'patient_reported',
-        condition_details JSONB,
-        diagnosed_notes TEXT,
-        verified_by TEXT,
-        verified_at TIMESTAMPTZ,
-        created_at TIMESTAMPTZ DEFAULT NOW(),
-        UNIQUE (patient_id, condition)
-      );
+function ensureColumnIfMissing(
+  db: Database.Database,
+  table: string,
+  column: string,
+  definition: string
+): void {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+}
 
-      ALTER TABLE patient_conditions ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'patient_reported';
-      ALTER TABLE patient_conditions ADD COLUMN IF NOT EXISTS verification_status TEXT NOT NULL DEFAULT 'patient_reported';
-      ALTER TABLE patient_conditions ADD COLUMN IF NOT EXISTS condition_details JSONB;
-      ALTER TABLE patient_conditions ADD COLUMN IF NOT EXISTS diagnosed_notes TEXT;
-      ALTER TABLE patient_conditions ADD COLUMN IF NOT EXISTS verified_by TEXT;
-      ALTER TABLE patient_conditions ADD COLUMN IF NOT EXISTS verified_at TIMESTAMPTZ;
+function seedInitialData(db: Database.Database): void {
+  const countRow = db.prepare("SELECT COUNT(*) AS cnt FROM users").get() as { cnt: number };
+  if (countRow.cnt > 0) {
+    return;
+  }
 
-      CREATE TABLE IF NOT EXISTS health_readings (
-        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        patient_id UUID NOT NULL,
-        condition TEXT NOT NULL,
-        readings JSONB NOT NULL,
-        recorded_at TIMESTAMPTZ DEFAULT NOW()
-      );
+  const defaultHash = bcrypt.hashSync("password", 10);
+  const doctorTestHash = bcrypt.hashSync("123456", 10);
+  const now = new Date().toISOString();
+  const daysAgo = (days: number) => new Date(Date.now() - 86400000 * days).toISOString();
+  const hoursAgo = (hours: number) => new Date(Date.now() - 3600000 * hours).toISOString();
+  const daysAhead = (days: number) =>
+    new Date(Date.now() + 86400000 * days).toISOString().slice(0, 16);
 
-      CREATE TABLE IF NOT EXISTS appointments (
-        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        patient_id UUID NOT NULL,
-        doctor_id UUID NOT NULL,
-        appointment_date TIMESTAMPTZ NOT NULL,
-        reason TEXT,
-        status TEXT NOT NULL DEFAULT 'pending',
-        created_at TIMESTAMPTZ DEFAULT NOW()
-      );
-
-      CREATE TABLE IF NOT EXISTS fhir_observations (
-        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        patient_id UUID NOT NULL,
-        resource_type TEXT NOT NULL,
-        fhir_resource JSONB NOT NULL,
-        created_at TIMESTAMPTZ DEFAULT NOW()
-      );
-
-      CREATE TABLE IF NOT EXISTS clinical_notes (
-        id TEXT PRIMARY KEY,
-        patient_id TEXT NOT NULL,
-        doctor_id TEXT NOT NULL,
-        doctor_name TEXT NOT NULL,
-        note TEXT NOT NULL,
-        recommendation TEXT NOT NULL,
-        created_at TIMESTAMPTZ DEFAULT NOW()
-      );
-
-      CREATE TABLE IF NOT EXISTS lab_reports (
-        id TEXT PRIMARY KEY,
-        patient_id TEXT NOT NULL,
-        patient_name TEXT NOT NULL,
-        doctor_id TEXT NOT NULL,
-        doctor_name TEXT NOT NULL,
-        test_name TEXT NOT NULL,
-        test_category TEXT NOT NULL,
-        priority TEXT NOT NULL DEFAULT 'routine',
-        status TEXT NOT NULL DEFAULT 'pending',
-        notes TEXT,
-        result_summary TEXT,
-        result_values JSONB,
-        report_file_name TEXT,
-        report_file_data TEXT,
-        requested_at TIMESTAMPTZ DEFAULT NOW(),
-        completed_at TIMESTAMPTZ
-      );
-
-      CREATE TABLE IF NOT EXISTS ml_predictions (
-        id TEXT PRIMARY KEY,
-        patient_id TEXT NOT NULL,
-        condition TEXT NOT NULL,
-        model_name TEXT NOT NULL,
-        inputs JSONB NOT NULL,
-        prediction INTEGER NOT NULL,
-        probability NUMERIC NOT NULL,
-        risk TEXT NOT NULL,
-        message TEXT,
-        created_at TIMESTAMPTZ DEFAULT NOW()
-      );
-    `);
-
-    const defaultHash = await bcrypt.hash("password", 10);
-    const doctorTestHash = await bcrypt.hash("123456", 10);
-
-    await pool.query(
-      `
+  const tx = db.transaction(() => {
+    const insertUser = db.prepare(`
       INSERT INTO users (id, name, email, password_hash, role, created_at)
-      VALUES
-        ($1, 'Demo Patient', 'patient@example.com', $8, 'patient', NOW()),
-        ($2, 'Rahul Kumar', 'rahul@example.com', $8, 'patient', NOW()),
-        ($3, 'Dr. Sarah Smith', 'doctor@example.com', $8, 'doctor', NOW()),
-        ($4, 'Dr. Robert Chen', 'chen@example.com', $8, 'doctor', NOW()),
-        ($5, 'Dr. Test Doctor', 'doctor@test.com', $9, 'doctor', NOW()),
-        ($6, 'System Administrator', 'admin@test.com', $8, 'admin', NOW()),
-        ($7, 'Maya Patel, CLS', 'lab@test.com', $8, 'lab_technician', NOW())
-      ON CONFLICT (email) DO NOTHING;
-      `,
-      [
-        DEMO_PATIENT_ID,
-        DEMO_PATIENT_2_ID,
-        DEMO_DOCTOR_ID,
-        DEMO_DOCTOR_2_ID,
-        DEMO_DOCTOR_3_ID,
-        DEMO_ADMIN_ID,
-        DEMO_LAB_ID,
-        defaultHash,
-        doctorTestHash,
-      ]
+      VALUES (?, ?, ?, ?, ?, ?)
+    `);
+    insertUser.run(DEMO_PATIENT_ID, "Demo Patient", "patient@example.com", defaultHash, "patient", now);
+    insertUser.run(DEMO_PATIENT_2_ID, "Rahul Kumar", "rahul@example.com", defaultHash, "patient", now);
+    insertUser.run(DEMO_DOCTOR_ID, "Dr. Sarah Smith", "doctor@example.com", defaultHash, "doctor", now);
+    insertUser.run(DEMO_DOCTOR_2_ID, "Dr. Robert Chen", "chen@example.com", defaultHash, "doctor", now);
+    insertUser.run(DEMO_DOCTOR_3_ID, "Dr. Test Doctor", "doctor@test.com", doctorTestHash, "doctor", now);
+    insertUser.run(DEMO_ADMIN_ID, "System Administrator", "admin@test.com", defaultHash, "admin", now);
+
+    const insertProfile = db.prepare(`
+      INSERT INTO patient_profiles (
+        patient_id, onboarding_completed, has_no_diagnosed_conditions, demographics, general_notes, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?)
+    `);
+    insertProfile.run(
+      DEMO_PATIENT_ID,
+      1,
+      0,
+      JSON.stringify({
+        age: 45,
+        biological_sex: "Female",
+        smoking_history: "never",
+        height_cm: 166,
+        weight_kg: 68,
+      }),
+      "Managing primary hypertension and monitoring occasional glucose readings.",
+      now
+    );
+    insertProfile.run(
+      DEMO_PATIENT_2_ID,
+      1,
+      0,
+      JSON.stringify({
+        age: 52,
+        biological_sex: "Male",
+        smoking_history: "former",
+        height_cm: 175,
+        weight_kg: 84,
+      }),
+      "Type 2 diabetes care plan with HbA1c monitoring.",
+      now
     );
 
-    await pool.query(
-      `
-      INSERT INTO patient_profiles (patient_id, onboarding_completed, has_no_diagnosed_conditions, demographics, general_notes)
-      VALUES
-        ($1, TRUE, FALSE, $3::jsonb, 'Managing hypertension and pre-diabetic glucose trends.'),
-        ($2, TRUE, FALSE, $4::jsonb, 'Type 2 diabetes monitoring.')
-      ON CONFLICT (patient_id) DO NOTHING;
-      `,
-      [
-        DEMO_PATIENT_ID,
-        DEMO_PATIENT_2_ID,
-        JSON.stringify({
-          age: 45,
-          biological_sex: "Female",
-          smoking_history: "never",
-          height_cm: 166,
-          weight_kg: 68,
-        }),
-        JSON.stringify({
-          age: 52,
-          biological_sex: "Male",
-          smoking_history: "former",
-          height_cm: 175,
-          weight_kg: 84,
-        }),
-      ]
+    const insertCond = db.prepare(`
+      INSERT INTO patient_conditions (
+        id, patient_id, condition, ml_profile, source, verification_status,
+        condition_details, diagnosed_notes, verified_by, verified_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    insertCond.run(
+      "e0000001-0000-0000-0000-000000000001",
+      DEMO_PATIENT_ID,
+      "hypertension",
+      JSON.stringify({
+        male: 0,
+        age: 45,
+        currentSmoker: 0,
+        cigsPerDay: 0,
+        BPMeds: 0,
+        diabetes: 0,
+        totChol: 195,
+        sysBP: 138,
+        diaBP: 88,
+        BMI: 24.5,
+        heartRate: 72,
+        glucose: 90,
+      }),
+      "doctor_verified",
+      "doctor_verified",
+      JSON.stringify({
+        bp_medication: "No",
+        history_notes: "Primary hypertension diagnosed 2 years ago.",
+      }),
+      "Confirmed essential hypertension on home telemetry.",
+      "Dr. Test Doctor",
+      daysAgo(3),
+      now
+    );
+    insertCond.run(
+      "e0000001-0000-0000-0000-000000000002",
+      DEMO_PATIENT_ID,
+      "diabetes",
+      null,
+      "patient_reported",
+      "patient_reported",
+      JSON.stringify({
+        diabetes_type: "Type 2",
+        history_notes: "Self-reported borderline fasting glucose.",
+      }),
+      "Self-reported during onboarding",
+      null,
+      null,
+      now
+    );
+    insertCond.run(
+      "e0000001-0000-0000-0000-000000000003",
+      DEMO_PATIENT_2_ID,
+      "diabetes",
+      null,
+      "doctor_verified",
+      "doctor_verified",
+      JSON.stringify({
+        diabetes_type: "Type 2",
+        history_notes: "Managed with metformin and dietary changes.",
+      }),
+      "Confirmed Type 2 diabetes mellitus.",
+      "Dr. Test Doctor",
+      daysAgo(5),
+      now
     );
 
-    await pool.query(
-      `
-      INSERT INTO patient_conditions (id, patient_id, condition, ml_profile, source, verification_status, condition_details, verified_by, verified_at, created_at)
-      VALUES (
-        'e0000001-0000-0000-0000-000000000001',
-        $1,
-        'hypertension',
-        $2::jsonb,
-        'doctor_verified',
-        'doctor_verified',
-        '{"bp_medication":"Yes","diagnosed_years":"3 years"}'::jsonb,
-        'Dr. Test Doctor',
-        NOW(),
-        NOW()
-      )
-      ON CONFLICT (patient_id, condition) DO NOTHING;
-      `,
-      [
-        DEMO_PATIENT_ID,
-        JSON.stringify({
-          male: 0,
-          age: 45,
-          currentSmoker: 0,
-          cigsPerDay: 0,
-          BPMeds: 0,
-          diabetes: 0,
-          totChol: 195,
-          BMI: 24.5,
-          glucose: 90,
-        }),
-      ]
+    const insertReading = db.prepare(`
+      INSERT INTO health_readings (
+        id, patient_id, condition, readings, risk_level, risk_summary, missing_fields, evaluation_source, recorded_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    insertReading.run(
+      "reading-seed-1",
+      DEMO_PATIENT_ID,
+      "hypertension",
+      JSON.stringify({ systolic: "120", diastolic: "80", heartRate: "70" }),
+      "Low",
+      "All recorded vital signs are within normal clinical thresholds.",
+      null,
+      "node_calibrated_fallback",
+      daysAgo(5)
+    );
+    insertReading.run(
+      "reading-seed-2",
+      DEMO_PATIENT_ID,
+      "diabetes",
+      JSON.stringify({
+        glucose: "118",
+        hba1c: "6.1",
+        weight: "68",
+        height: "166",
+        smoking_history: "never",
+      }),
+      "Moderate",
+      "Monitor closely: Prediabetes HbA1c 6.1%.",
+      null,
+      "node_calibrated_fallback",
+      daysAgo(4)
+    );
+    insertReading.run(
+      "reading-seed-3",
+      DEMO_PATIENT_ID,
+      "hypertension",
+      JSON.stringify({ systolic: "134", diastolic: "86", heartRate: "72" }),
+      "Moderate",
+      "Monitor closely: Elevated Systolic BP 134 mmHg, Borderline Diastolic BP 86 mmHg.",
+      null,
+      "node_calibrated_fallback",
+      daysAgo(2)
+    );
+    insertReading.run(
+      "reading-seed-4",
+      DEMO_PATIENT_ID,
+      "hypertension",
+      JSON.stringify({ systolic: "136", diastolic: "88", heartRate: "75" }),
+      "Moderate",
+      "Monitor closely: Elevated Systolic BP 136 mmHg, Borderline Diastolic BP 88 mmHg.",
+      null,
+      "node_calibrated_fallback",
+      now
+    );
+    insertReading.run(
+      "reading-seed-5",
+      DEMO_PATIENT_2_ID,
+      "diabetes",
+      JSON.stringify({
+        glucose: "184",
+        hba1c: "7.6",
+        weight: "84",
+        height: "175",
+        smoking_history: "former",
+      }),
+      "High",
+      "Elevated glycemic profile (HbA1c 7.6%, Glucose 184 mg/dL).",
+      null,
+      "node_calibrated_fallback",
+      hoursAgo(5)
     );
 
-    const readingCount = await pool.query("SELECT COUNT(*)::int AS cnt FROM health_readings");
-    if (readingCount.rows[0]?.cnt === 0) {
-      await pool.query(
-        `
-        INSERT INTO health_readings (patient_id, condition, readings, recorded_at)
-        VALUES
-          ($1, 'hypertension', '{"systolic":"134","diastolic":"86","heartRate":"72"}'::jsonb, NOW() - INTERVAL '2 days'),
-          ($1, 'hypertension', '{"systolic":"136","diastolic":"88","heartRate":"75"}'::jsonb, NOW())
-        `,
-        [DEMO_PATIENT_ID]
-      );
-    }
+    const insertMl = db.prepare(`
+      INSERT INTO ml_predictions (
+        id, patient_id, condition, model_name, inputs, prediction, probability, risk, message, source, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    insertMl.run(
+      "ml-pred-seed-1",
+      DEMO_PATIENT_ID,
+      "hypertension",
+      "Hypertension Risk Classifier",
+      JSON.stringify({ sysBP: 136, diaBP: 88, heartRate: 75, age: 45, BMI: 24.5 }),
+      0,
+      14.2,
+      "Low",
+      "Calibrated 10-year hypertension risk 14.2% (Elevated / Stage 1 BP Range: 136/88 mmHg).",
+      "python_ml_service",
+      hoursAgo(12)
+    );
 
-    const labCount = await pool.query("SELECT COUNT(*)::int AS cnt FROM lab_reports");
-    if (labCount.rows[0]?.cnt === 0) {
-      await pool.query(
-        `INSERT INTO lab_reports (id, patient_id, patient_name, doctor_id, doctor_name, test_name, test_category, priority, status, notes, result_summary, result_values, requested_at, completed_at)
-         VALUES
-         ('lab-rep-seed-1', $1, 'Demo Patient', $3, 'Dr. Test Doctor', 'HbA1c & Fasting Lipid Panel', 'Endocrinology / Metabolic', 'routine', 'pending', 'Patient fasting 10 hours prior to venous draw.', NULL, NULL, NOW() - INTERVAL '18 hours', NULL),
-         ('lab-rep-seed-2', $2, 'Rahul Kumar', $3, 'Dr. Test Doctor', 'Comprehensive Metabolic Panel (CMP) + eGFR', 'Renal & Electrolytes', 'urgent', 'in_progress', 'Assess renal clearance and baseline serum creatinine.', NULL, NULL, NOW() - INTERVAL '8 hours', NULL),
-         ('lab-rep-seed-3', $1, 'Demo Patient', $3, 'Dr. Sarah Smith', 'Thyroid Stimulating Hormone (TSH, Free T4)', 'Endocrinology', 'routine', 'completed', 'Baseline thyroid screening.', 'Within normal euthyroid reference limits.', '{"TSH":"2.14 mIU/L","FreeT4":"1.18 ng/dL"}'::jsonb, NOW() - INTERVAL '6 days', NOW() - INTERVAL '5 days')
-         ON CONFLICT (id) DO NOTHING`,
-        [DEMO_PATIENT_ID, DEMO_PATIENT_2_ID, DEMO_DOCTOR_3_ID]
-      );
-    }
-  } catch (err) {
-    console.warn("Could not ensure extra PG tables:", err);
-  }
+    const insertApt = db.prepare(`
+      INSERT INTO appointments (id, patient_id, doctor_id, appointment_date, reason, status, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `);
+    insertApt.run(
+      "apt-seed-1",
+      DEMO_PATIENT_ID,
+      DEMO_DOCTOR_3_ID,
+      daysAhead(3),
+      "Hypertension follow-up consultation",
+      "approved",
+      now
+    );
+    insertApt.run(
+      "apt-seed-2",
+      DEMO_PATIENT_2_ID,
+      DEMO_DOCTOR_3_ID,
+      daysAhead(2),
+      "Glycemic review and HbA1c panel discussion",
+      "pending",
+      now
+    );
+
+    const insertNote = db.prepare(`
+      INSERT INTO clinical_notes (id, patient_id, doctor_id, doctor_name, note, recommendation, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `);
+    insertNote.run(
+      "note-seed-1",
+      DEMO_PATIENT_ID,
+      DEMO_DOCTOR_3_ID,
+      "Dr. Test Doctor",
+      "Home blood pressure averages 134/86 mmHg over the last 7 days with stable resting pulse.",
+      "Continue low-sodium DASH meal plan, log morning and evening BP for 14 days, and complete lipid panel prior to follow-up.",
+      daysAgo(1)
+    );
+
+    const insertLab = db.prepare(`
+      INSERT INTO lab_reports (
+        id, patient_id, patient_name, doctor_id, doctor_name, test_name, test_category,
+        priority, status, notes, result_summary, result_values, report_file_name,
+        report_file_path, report_file_data, requested_at, completed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    insertLab.run(
+      "lab-rep-seed-1",
+      DEMO_PATIENT_ID,
+      "Demo Patient",
+      DEMO_DOCTOR_3_ID,
+      "Dr. Test Doctor",
+      "HbA1c & Fasting Lipid Panel",
+      "Endocrinology / Metabolic",
+      "routine",
+      "pending",
+      "Patient fasting 10 hours prior to venous draw.",
+      null,
+      null,
+      null,
+      null,
+      null,
+      hoursAgo(18),
+      null
+    );
+    insertLab.run(
+      "lab-rep-seed-2",
+      DEMO_PATIENT_2_ID,
+      "Rahul Kumar",
+      DEMO_DOCTOR_3_ID,
+      "Dr. Test Doctor",
+      "Comprehensive Metabolic Panel (CMP) + eGFR",
+      "Renal & Electrolytes",
+      "urgent",
+      "in_progress",
+      "Assess renal clearance and baseline serum creatinine.",
+      null,
+      null,
+      null,
+      null,
+      null,
+      hoursAgo(8),
+      null
+    );
+    insertLab.run(
+      "lab-rep-seed-3",
+      DEMO_PATIENT_ID,
+      "Demo Patient",
+      DEMO_DOCTOR_ID,
+      "Dr. Sarah Smith",
+      "Thyroid Stimulating Hormone (TSH, Free T4)",
+      "Endocrinology",
+      "routine",
+      "completed",
+      "Baseline thyroid screening.",
+      "Within normal euthyroid reference limits.",
+      JSON.stringify({ TSH: "2.14 mIU/L", FreeT4: "1.18 ng/dL" }),
+      "tsh_panel_patient_001.pdf",
+      null,
+      null,
+      daysAgo(6),
+      daysAgo(5)
+    );
+  });
+
+  tx();
+  console.log("[Database] Initialized clean SQLite database with default clinical seed records.");
 }
+
+export async function initializeDatabase(): Promise<Database.Database> {
+  if (dbInstance) return dbInstance;
+
+  const dbDir = path.dirname(env.databasePath);
+  fs.mkdirSync(dbDir, { recursive: true });
+  fs.mkdirSync(env.uploadsDir, { recursive: true });
+
+  const db = new Database(env.databasePath, { timeout: 5000 });
+  db.pragma("journal_mode = WAL");
+  db.pragma("synchronous = NORMAL");
+  db.pragma("foreign_keys = ON");
+  db.pragma("busy_timeout = 5000");
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      email TEXT UNIQUE NOT NULL,
+      password_hash TEXT NOT NULL,
+      role TEXT NOT NULL DEFAULT 'patient' CHECK (role IN ('patient', 'doctor', 'admin')),
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS password_resets (
+      email TEXT PRIMARY KEY,
+      code_hash TEXT NOT NULL,
+      expires_at INTEGER NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS patient_profiles (
+      patient_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      onboarding_completed INTEGER NOT NULL DEFAULT 0,
+      has_no_diagnosed_conditions INTEGER NOT NULL DEFAULT 0,
+      demographics TEXT NOT NULL DEFAULT '{}',
+      general_notes TEXT,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS patient_conditions (
+      id TEXT PRIMARY KEY,
+      patient_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      condition TEXT NOT NULL,
+      ml_profile TEXT,
+      source TEXT NOT NULL DEFAULT 'patient_reported',
+      verification_status TEXT NOT NULL DEFAULT 'patient_reported',
+      condition_details TEXT,
+      diagnosed_notes TEXT,
+      verified_by TEXT,
+      verified_at TEXT,
+      created_at TEXT NOT NULL,
+      UNIQUE (patient_id, condition)
+    );
+
+    CREATE TABLE IF NOT EXISTS health_readings (
+      id TEXT PRIMARY KEY,
+      patient_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      condition TEXT NOT NULL,
+      readings TEXT NOT NULL,
+      risk_level TEXT,
+      risk_summary TEXT,
+      missing_fields TEXT,
+      evaluation_source TEXT,
+      recorded_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS appointments (
+      id TEXT PRIMARY KEY,
+      patient_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      doctor_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      appointment_date TEXT NOT NULL,
+      reason TEXT,
+      status TEXT NOT NULL DEFAULT 'pending',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS fhir_observations (
+      id TEXT PRIMARY KEY,
+      patient_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      resource_type TEXT NOT NULL,
+      fhir_resource TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS clinical_notes (
+      id TEXT PRIMARY KEY,
+      patient_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      doctor_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      doctor_name TEXT NOT NULL,
+      note TEXT NOT NULL,
+      recommendation TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS lab_reports (
+      id TEXT PRIMARY KEY,
+      patient_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      patient_name TEXT NOT NULL,
+      doctor_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      doctor_name TEXT NOT NULL,
+      test_name TEXT NOT NULL,
+      test_category TEXT NOT NULL,
+      priority TEXT NOT NULL DEFAULT 'routine',
+      status TEXT NOT NULL DEFAULT 'pending',
+      notes TEXT,
+      result_summary TEXT,
+      result_values TEXT,
+      report_file_name TEXT,
+      report_file_path TEXT,
+      report_file_data TEXT,
+      requested_at TEXT NOT NULL,
+      completed_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS ml_predictions (
+      id TEXT PRIMARY KEY,
+      patient_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      condition TEXT NOT NULL,
+      model_name TEXT NOT NULL,
+      inputs TEXT NOT NULL,
+      prediction INTEGER NOT NULL,
+      probability REAL,
+      risk TEXT NOT NULL,
+      message TEXT,
+      source TEXT NOT NULL DEFAULT 'python_ml_service',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
+    CREATE INDEX IF NOT EXISTS idx_users_role ON users(role);
+    CREATE INDEX IF NOT EXISTS idx_pc_patient ON patient_conditions(patient_id);
+    CREATE INDEX IF NOT EXISTS idx_hr_patient_time ON health_readings(patient_id, recorded_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_apt_patient ON appointments(patient_id, appointment_date DESC);
+    CREATE INDEX IF NOT EXISTS idx_apt_doctor ON appointments(doctor_id, appointment_date DESC);
+    CREATE INDEX IF NOT EXISTS idx_fhir_patient ON fhir_observations(patient_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_notes_patient ON clinical_notes(patient_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_labs_patient ON lab_reports(patient_id, requested_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_ml_patient ON ml_predictions(patient_id, created_at DESC);
+  `);
+
+  ensureColumnIfMissing(db, "lab_reports", "report_file_path", "TEXT");
+  ensureColumnIfMissing(db, "health_readings", "missing_fields", "TEXT");
+  ensureColumnIfMissing(db, "health_readings", "evaluation_source", "TEXT");
+
+  seedInitialData(db);
+
+  dbInstance = db;
+  console.log(`[Database] SQLite ready at ${env.databasePath} (uploads: ${env.uploadsDir})`);
+  return db;
+}
+
+export const ensureExtraTables = initializeDatabase;

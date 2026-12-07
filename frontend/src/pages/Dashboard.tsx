@@ -28,7 +28,7 @@ import { AppShell } from "../layouts/AppShell";
 import { StatusBadge } from "../components/StatusBadge";
 import { useAuth } from "../context/AuthContext";
 import { useToast } from "../context/ToastContext";
-import { apiFetch } from "../services/api";
+import { apiFetch, parseJsonResponse } from "../services/api";
 import {
   fetchMlHistory,
   runMlAssessment,
@@ -46,13 +46,14 @@ import {
 import {
   checkDiabetesMlReadiness,
   checkHypertensionMlReadiness,
-  evaluateRecordRisk,
   getConditionName,
   getPatientFriendlyRecommendations,
   getRoleHomeRoute,
   getVitalLabel,
   getVitalUnit,
+  resolveReadingRisk,
 } from "../utils/clinical";
+import type { MlEndpoint } from "../services/mlService";
 
 type Appointment = {
   id: string;
@@ -128,9 +129,9 @@ function Dashboard() {
         setConditions(profileBundle.conditions || []);
         setReadings(readingsList);
         setMlHistory(historyList);
-        if (aptsRes.ok) setAppointments(await aptsRes.json());
-        if (notesRes.ok) setNotes(await notesRes.json());
-        if (labsRes.ok) setLabReports(await labsRes.json());
+        if (aptsRes.ok) setAppointments(await parseJsonResponse(aptsRes));
+        if (notesRes.ok) setNotes(await parseJsonResponse(notesRes));
+        if (labsRes.ok) setLabReports(await parseJsonResponse(labsRes));
       } catch (error) {
         console.error("Error loading patient dashboard:", error);
       } finally {
@@ -339,7 +340,7 @@ function Dashboard() {
   }, [lowerConditions, latestVitals]);
 
   const latest = readings[0];
-  const risk = latest ? evaluateRecordRisk(latest.condition, latest.readings) : "Monitoring";
+  const risk = latest ? resolveReadingRisk(latest) : "Monitoring";
   const recommendations = getPatientFriendlyRecommendations(
     risk,
     latest?.condition || conditions[0]?.condition
@@ -393,8 +394,8 @@ function Dashboard() {
   }, [user, lowerConditions, profile, readings, conditions]);
 
   const handleRunMl = async (
-    modelKey: "diabetes" | "hypertension",
-    endpoint: "/api/ml/diabetes" | "/api/ml/hypertension",
+    modelKey: string,
+    endpoint: MlEndpoint,
     payload: Record<string, any>
   ) => {
     setRunningModel(modelKey);
@@ -629,7 +630,13 @@ function Dashboard() {
               </h2>
               <StatusBadge
                 status={risk === "Monitoring" ? "neutral" : risk}
-                label={risk === "Monitoring" ? "No Readings" : `${risk} Risk`}
+                label={
+                  risk === "Monitoring"
+                    ? "No Readings"
+                    : risk === "Incomplete"
+                    ? "Incomplete Data"
+                    : `${risk} Risk`
+                }
               />
             </div>
 
@@ -640,6 +647,9 @@ function Dashboard() {
                   ).toLocaleDateString()})`
                 : "No health readings available yet. Add your first reading to start monitoring."}
             </p>
+            {latest?.risk_summary && (
+              <p className="mt-1 text-xs font-medium text-[#163B65]">{latest.risk_summary}</p>
+            )}
 
             <div className="mt-5 space-y-3">
               <h3 className="text-xs font-semibold uppercase tracking-wider text-[#64748B]">
@@ -824,7 +834,7 @@ function Dashboard() {
               </div>
             )}
 
-            {/* Other Condition Clinical Monitoring Cards */}
+            {/* Other Condition Clinical Monitoring & Engine Cards */}
             {conditions
               .filter(
                 (c) =>
@@ -832,13 +842,23 @@ function Dashboard() {
                   c.condition.toLowerCase() !== "hypertension"
               )
               .map((c) => {
+                const lowerKey = c.condition.toLowerCase();
                 const condReadings = readings.filter(
-                  (r) => r.condition.toLowerCase() === c.condition.toLowerCase()
+                  (r) => r.condition.toLowerCase() === lowerKey
                 );
                 const latestCondRec = condReadings[0];
                 const condRisk = latestCondRec
-                  ? evaluateRecordRisk(latestCondRec.condition, latestCondRec.readings)
+                  ? resolveReadingRisk(latestCondRec)
                   : "Monitoring";
+
+                const endpointMap: Record<string, MlEndpoint> = {
+                  copd: "/api/ml/copd",
+                  asthma: "/api/ml/asthma",
+                  ckd: "/api/ml/ckd",
+                  obesity: "/api/ml/obesity",
+                  thyroid: "/api/ml/thyroid",
+                };
+                const targetEndpoint = endpointMap[lowerKey];
 
                 return (
                   <div key={c.id} className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-5">
@@ -848,16 +868,56 @@ function Dashboard() {
                       </h3>
                       <StatusBadge
                         status={condRisk === "Monitoring" ? "neutral" : condRisk}
-                        label={condRisk === "Monitoring" ? "Awaiting Vitals" : `${condRisk} Risk`}
+                        label={
+                          condRisk === "Monitoring"
+                            ? "Awaiting Vitals"
+                            : condRisk === "Incomplete"
+                            ? "Incomplete Data"
+                            : `${condRisk} Risk`
+                        }
                       />
                     </div>
                     <p className="mt-2 text-xs text-[#64748B] leading-relaxed">
                       {latestCondRec
                         ? `Last logged on ${new Date(latestCondRec.recorded_at).toLocaleString()}.`
-                        : c.condition.toLowerCase() === "heart_disease"
+                        : lowerKey === "heart_disease"
                         ? "Log BP, heart rate, and SpO2 in Health Monitoring. Full cardiology ML scoring requires clinical workup inputs from your physician."
                         : "No readings recorded for this condition yet. Log vitals in Health Monitoring to track trends."}
                     </p>
+                    {latestCondRec?.risk_summary && (
+                      <p className="mt-1.5 text-xs text-[#1E293B]">{latestCondRec.risk_summary}</p>
+                    )}
+                    {targetEndpoint && latestCondRec && user && (
+                      <div className="mt-3">
+                        <button
+                          type="button"
+                          disabled={runningModel === lowerKey}
+                          onClick={() =>
+                            handleRunMl(lowerKey, targetEndpoint, {
+                              patientId: user.id,
+                              ...(latestCondRec.readings || {}),
+                              ...(lowerKey === "obesity" &&
+                              !latestCondRec.readings?.bmi &&
+                              profile?.demographics?.weight_kg &&
+                              profile?.demographics?.height_cm
+                                ? {
+                                    weight: profile.demographics.weight_kg,
+                                    height: profile.demographics.height_cm,
+                                  }
+                                : {}),
+                            })
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-semibold text-[#2563EB] hover:bg-[#EFF6FF] disabled:opacity-60"
+                        >
+                          <Activity className="h-3.5 w-3.5" />
+                          <span>
+                            {runningModel === lowerKey
+                              ? "Evaluating..."
+                              : `Run ${getConditionName(c.condition)} Risk Check`}
+                          </span>
+                        </button>
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -882,7 +942,9 @@ function Dashboard() {
                           {item.model_name}
                         </span>
                         <span className="text-xs font-mono tabular-nums text-[#64748B]">
-                          {Number(item.probability).toFixed(1)}% probability
+                          {item.probability !== null && item.probability !== undefined
+                            ? `${Number(item.probability).toFixed(1)}% probability`
+                            : "Clinical Guideline Engine"}
                         </span>
                       </div>
                       {item.message && (
@@ -927,7 +989,7 @@ function Dashboard() {
           ) : (
             <div className="divide-y divide-[#E2E8F0]">
               {readings.slice(0, 3).map((rec) => {
-                const rRisk = evaluateRecordRisk(rec.condition, rec.readings);
+                const rRisk = resolveReadingRisk(rec);
                 return (
                   <div key={rec.id} className="py-3.5 flex items-center justify-between gap-4">
                     <div className="min-w-0">
@@ -945,7 +1007,10 @@ function Dashboard() {
                       <span className="text-xs text-[#64748B] tabular-nums hidden sm:inline">
                         {new Date(rec.recorded_at).toLocaleDateString()}
                       </span>
-                      <StatusBadge status={rRisk} />
+                      <StatusBadge
+                        status={rRisk}
+                        label={rRisk === "Incomplete" ? "Incomplete Data" : `${rRisk} Risk`}
+                      />
                     </div>
                   </div>
                 );

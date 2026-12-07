@@ -1,4 +1,4 @@
-import { apiFetch } from "./api";
+import { apiFetch, parseJsonResponse } from "./api";
 
 export interface PatientDemographics {
   age?: number | null;
@@ -70,13 +70,13 @@ export interface DoctorPatientSummary {
 export async function fetchMyProfile(): Promise<PatientProfileBundle> {
   const res = await apiFetch("/api/patient-profile");
   if (!res.ok) throw new Error("Failed to load patient profile");
-  return res.json();
+  return parseJsonResponse<PatientProfileBundle>(res);
 }
 
 export async function fetchPatientProfile(patientId: string): Promise<PatientProfileBundle> {
   const res = await apiFetch(`/api/patient-profile/${encodeURIComponent(patientId)}`);
   if (!res.ok) throw new Error("Failed to load patient profile");
-  return res.json();
+  return parseJsonResponse<PatientProfileBundle>(res);
 }
 
 export async function saveOnboardingProfile(payload: OnboardingPayload) {
@@ -85,7 +85,7 @@ export async function saveOnboardingProfile(payload: OnboardingPayload) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
-  const data = await res.json();
+  const data = await parseJsonResponse(res);
   if (!res.ok) throw new Error(data.message || "Failed to save health profile");
   return data;
 }
@@ -100,7 +100,7 @@ export async function verifyCondition(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ verificationStatus, clinicalNote }),
   });
-  const data = await res.json();
+  const data = await parseJsonResponse(res);
   if (!res.ok) throw new Error(data.message || "Failed to update verification status");
   return data.condition || data;
 }
@@ -108,5 +108,5 @@ export async function verifyCondition(
 export async function fetchDoctorPatients(): Promise<DoctorPatientSummary[]> {
   const res = await apiFetch("/api/doctor/patients");
   if (!res.ok) throw new Error("Failed to load patient roster");
-  return res.json();
+  return parseJsonResponse<DoctorPatientSummary[]>(res);
 }

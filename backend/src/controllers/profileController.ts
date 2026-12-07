@@ -1,18 +1,18 @@
+import crypto from "crypto";
 import type { Response } from "express";
-import { normalizePatientIdForQuery, pool, useMockDb } from "../config/db.js";
-import type { AuthenticatedRequest } from "../middleware/auth.js";
 import {
-  mockConditions,
-  mockObservations,
-  mockProfiles,
-  mockReadings,
-  mockUsers,
-} from "../models/mockStore.js";
+  getDb,
+  normalizePatientIdForQuery,
+  parseJsonColumn,
+  runInTransaction,
+} from "../config/db.js";
+import { idsMatch, type AuthenticatedRequest } from "../middleware/auth.js";
 import type {
   PatientCondition,
   PatientDemographics,
   PatientProfile,
 } from "../models/types.js";
+import { evaluateHealthReading } from "../services/mlService.js";
 
 const CANONICAL_CONDITIONS: Record<string, string> = {
   diabetes: "diabetes",
@@ -43,57 +43,60 @@ function defaultProfile(patientId: string): PatientProfile {
   };
 }
 
-async function fetchPatientConditions(patientId: string): Promise<PatientCondition[]> {
-  if (!useMockDb && pool) {
-    try {
-      const normalized = normalizePatientIdForQuery(patientId);
-      const res = await pool.query(
-        `SELECT id, patient_id, condition, ml_profile, source, verification_status,
-                condition_details, diagnosed_notes, verified_by, verified_at, created_at
-         FROM patient_conditions
-         WHERE patient_id::text = $1 OR patient_id::text = $2
-         ORDER BY created_at ASC`,
-        [patientId, normalized]
-      );
-      return res.rows;
-    } catch (err) {
-      console.warn("PG fetchPatientConditions fallback:", err);
-    }
-  }
-  return mockConditions.filter((c) => c.patient_id === patientId);
+function hydrateProfileRow(row: any, fallbackPatientId: string): PatientProfile {
+  if (!row) return defaultProfile(fallbackPatientId);
+  return {
+    patient_id: String(row.patient_id),
+    onboarding_completed: Boolean(row.onboarding_completed),
+    has_no_diagnosed_conditions: Boolean(row.has_no_diagnosed_conditions),
+    demographics: parseJsonColumn<PatientDemographics>(row.demographics, {}),
+    general_notes: row.general_notes ?? null,
+    updated_at: String(row.updated_at || new Date().toISOString()),
+  };
 }
 
-async function fetchPatientProfileRow(patientId: string): Promise<PatientProfile> {
-  if (!useMockDb && pool) {
-    try {
-      const normalized = normalizePatientIdForQuery(patientId);
-      const res = await pool.query(
-        `SELECT patient_id, onboarding_completed, has_no_diagnosed_conditions, demographics, general_notes, updated_at
-         FROM patient_profiles
-         WHERE patient_id = $1 OR patient_id = $2
-         LIMIT 1`,
-        [patientId, normalized]
-      );
-      if (res.rows.length > 0) {
-        return res.rows[0];
-      }
-      return defaultProfile(patientId);
-    } catch (err) {
-      console.warn("PG fetchPatientProfileRow fallback:", err);
-    }
-  }
-  return (
-    mockProfiles.find((p) => p.patient_id === patientId) || defaultProfile(patientId)
-  );
+function hydrateConditionRow(row: any): PatientCondition {
+  return {
+    ...row,
+    ml_profile: parseJsonColumn(row.ml_profile, null),
+    condition_details: parseJsonColumn(row.condition_details, null),
+  };
+}
+
+function fetchPatientConditions(patientId: string): PatientCondition[] {
+  const db = getDb();
+  const normalized = normalizePatientIdForQuery(patientId);
+  const rows = db
+    .prepare(
+      `SELECT id, patient_id, condition, ml_profile, source, verification_status,
+              condition_details, diagnosed_notes, verified_by, verified_at, created_at
+       FROM patient_conditions
+       WHERE patient_id = ? OR patient_id = ?
+       ORDER BY created_at ASC`
+    )
+    .all(patientId, normalized);
+  return rows.map(hydrateConditionRow);
+}
+
+function fetchPatientProfileRow(patientId: string): PatientProfile {
+  const db = getDb();
+  const normalized = normalizePatientIdForQuery(patientId);
+  const row = db
+    .prepare(
+      `SELECT patient_id, onboarding_completed, has_no_diagnosed_conditions, demographics, general_notes, updated_at
+       FROM patient_profiles
+       WHERE patient_id = ? OR patient_id = ?
+       LIMIT 1`
+    )
+    .get(patientId, normalized);
+  return hydrateProfileRow(row, normalized);
 }
 
 export async function getMyProfile(req: AuthenticatedRequest, res: Response) {
   try {
     const patientId = req.authUser!.id;
-    const [profile, conditions] = await Promise.all([
-      fetchPatientProfileRow(patientId),
-      fetchPatientConditions(patientId),
-    ]);
+    const profile = fetchPatientProfileRow(patientId);
+    const conditions = fetchPatientConditions(patientId);
     return res.json({ profile, conditions });
   } catch (error) {
     console.error("getMyProfile error:", error);
@@ -104,30 +107,16 @@ export async function getMyProfile(req: AuthenticatedRequest, res: Response) {
 export async function getPatientProfileById(req: AuthenticatedRequest, res: Response) {
   try {
     const { patientId } = req.params;
-    const [profile, conditions] = await Promise.all([
-      fetchPatientProfileRow(patientId),
-      fetchPatientConditions(patientId),
-    ]);
+    const db = getDb();
+    const normalized = normalizePatientIdForQuery(patientId);
 
-    let patientInfo: { id: string; name: string; email: string } | null = null;
-    if (!useMockDb && pool) {
-      try {
-        const normalized = normalizePatientIdForQuery(patientId);
-        const uRes = await pool.query(
-          "SELECT id, name, email FROM users WHERE id::text = $1 OR id::text = $2 LIMIT 1",
-          [patientId, normalized]
-        );
-        if (uRes.rows[0]) {
-          patientInfo = uRes.rows[0];
-        }
-      } catch {
-        // Fallback to mockUsers below
-      }
-    }
-    if (!patientInfo) {
-      const u = mockUsers.find((m) => m.id === patientId);
-      if (u) patientInfo = { id: u.id, name: u.name, email: u.email };
-    }
+    const profile = fetchPatientProfileRow(patientId);
+    const conditions = fetchPatientConditions(patientId);
+    const patientInfo =
+      (db
+        .prepare("SELECT id, name, email FROM users WHERE id = ? OR id = ? LIMIT 1")
+        .get(patientId, normalized) as { id: string; name: string; email: string } | undefined) ||
+      null;
 
     return res.json({
       patient: patientInfo,
@@ -143,10 +132,21 @@ export async function getPatientProfileById(req: AuthenticatedRequest, res: Resp
 export async function savePatientProfile(req: AuthenticatedRequest, res: Response) {
   try {
     const requester = req.authUser!;
-    const targetPatientId =
+    const rawTargetId =
       requester.role === "patient"
         ? requester.id
         : String(req.body.patientId || requester.id);
+
+    const db = getDb();
+    const normalizedTarget = normalizePatientIdForQuery(rawTargetId);
+    const patientUser = db
+      .prepare("SELECT id FROM users WHERE id = ? OR id = ? LIMIT 1")
+      .get(rawTargetId, normalizedTarget) as { id: string } | undefined;
+
+    if (!patientUser) {
+      return res.status(404).json({ message: "Target patient account not found" });
+    }
+    const targetPatientId = patientUser.id;
 
     const hasNoDiagnosedConditions = Boolean(req.body.hasNoDiagnosedConditions);
     const rawConditions: Array<{
@@ -155,7 +155,6 @@ export async function savePatientProfile(req: AuthenticatedRequest, res: Respons
       notes?: string;
     }> = Array.isArray(req.body.selectedConditions) ? req.body.selectedConditions : [];
 
-    // Enforce mutual exclusivity between "No diagnosed condition" and diagnosed conditions
     if (hasNoDiagnosedConditions && rawConditions.length > 0) {
       return res.status(400).json({
         message:
@@ -170,7 +169,6 @@ export async function savePatientProfile(req: AuthenticatedRequest, res: Respons
       });
     }
 
-    // Deduplicate and validate conditions
     const deduped = new Map<
       string,
       { condition: string; details: Record<string, any>; notes: string | null }
@@ -235,161 +233,12 @@ export async function savePatientProfile(req: AuthenticatedRequest, res: Respons
       readings: Record<string, string | number>;
     }> = Array.isArray(req.body.initialReadings) ? req.body.initialReadings : [];
 
-    const now = new Date().toISOString();
-
-    if (!useMockDb && pool) {
-      try {
-        const pgPatientId = normalizePatientIdForQuery(targetPatientId);
-
-        const profRes = await pool.query(
-          `INSERT INTO patient_profiles (patient_id, onboarding_completed, has_no_diagnosed_conditions, demographics, general_notes, updated_at)
-           VALUES ($1, TRUE, $2, $3::jsonb, $4, NOW())
-           ON CONFLICT (patient_id)
-           DO UPDATE SET
-             onboarding_completed = TRUE,
-             has_no_diagnosed_conditions = EXCLUDED.has_no_diagnosed_conditions,
-             demographics = EXCLUDED.demographics,
-             general_notes = EXCLUDED.general_notes,
-             updated_at = NOW()
-           RETURNING *`,
-          [
-            pgPatientId,
-            hasNoDiagnosedConditions,
-            JSON.stringify(demographics),
-            generalNotes,
-          ]
-        );
-
-        const existingCondsRes = await pool.query(
-          "SELECT id, condition, verification_status, ml_profile FROM patient_conditions WHERE patient_id::text = $1",
-          [pgPatientId]
-        );
-
-        const desiredKeys = new Set(Array.from(deduped.keys()));
-
-        // Remove unchecked patient-reported conditions (keep doctor_verified unless explicitly replaced)
-        for (const existing of existingCondsRes.rows) {
-          if (
-            !desiredKeys.has(String(existing.condition).toLowerCase()) &&
-            existing.verification_status !== "doctor_verified"
-          ) {
-            await pool.query("DELETE FROM patient_conditions WHERE id = $1", [existing.id]);
-          }
-        }
-
-        if (hasNoDiagnosedConditions) {
-          await pool.query(
-            "DELETE FROM patient_conditions WHERE patient_id::text = $1 AND verification_status != 'doctor_verified'",
-            [pgPatientId]
-          );
-        } else {
-          for (const item of deduped.values()) {
-            await pool.query(
-              `INSERT INTO patient_conditions (patient_id, condition, source, verification_status, condition_details, diagnosed_notes, created_at)
-               VALUES ($1::uuid, $2, 'patient_reported', 'patient_reported', $3::jsonb, $4, NOW())
-               ON CONFLICT (patient_id, condition)
-               DO UPDATE SET
-                 condition_details = EXCLUDED.condition_details,
-                 diagnosed_notes = COALESCE(EXCLUDED.diagnosed_notes, patient_conditions.diagnosed_notes)`,
-              [
-                pgPatientId,
-                item.condition,
-                JSON.stringify(item.details || {}),
-                item.notes,
-              ]
-            );
-          }
-        }
-
-        // Persist optional baseline readings ONLY when patient actually entered measurements
-        for (const entry of initialReadings) {
-          const cleanReadings: Record<string, string> = {};
-          Object.entries(entry.readings || {}).forEach(([k, v]) => {
-            if (v !== undefined && v !== null && String(v).trim() !== "") {
-              cleanReadings[k] = String(v).trim();
-            }
-          });
-          if (Object.keys(cleanReadings).length === 0) continue;
-
-          const condKey =
-            entry.condition === "general"
-              ? "general"
-              : normalizeConditionKey(entry.condition) || entry.condition;
-
-          await pool.query(
-            `INSERT INTO health_readings (patient_id, condition, readings)
-             VALUES ($1::uuid, $2, $3::jsonb)`,
-            [pgPatientId, condKey, JSON.stringify(cleanReadings)]
-          );
-        }
-
-        const updatedConditions = await fetchPatientConditions(targetPatientId);
-        return res.json({
-          message: "Patient health profile saved successfully",
-          onboardingCompleted: true,
-          profile: profRes.rows[0],
-          conditions: updatedConditions,
-        });
-      } catch (err) {
-        console.warn("PG savePatientProfile fallback:", err);
-      }
-    }
-
-    // Mock store persistence
-    const existingIdx = mockProfiles.findIndex((p) => p.patient_id === targetPatientId);
-    const savedProfile: PatientProfile = {
-      patient_id: targetPatientId,
-      onboarding_completed: true,
-      has_no_diagnosed_conditions: hasNoDiagnosedConditions,
-      demographics,
-      general_notes: generalNotes,
-      updated_at: now,
-    };
-    if (existingIdx >= 0) {
-      mockProfiles[existingIdx] = savedProfile;
-    } else {
-      mockProfiles.push(savedProfile);
-    }
-
-    const desiredKeys = new Set(Array.from(deduped.keys()));
-    for (let i = mockConditions.length - 1; i >= 0; i--) {
-      const c = mockConditions[i];
-      if (
-        c.patient_id === targetPatientId &&
-        (hasNoDiagnosedConditions || !desiredKeys.has(c.condition.toLowerCase())) &&
-        c.verification_status !== "doctor_verified"
-      ) {
-        mockConditions.splice(i, 1);
-      }
-    }
-
-    if (!hasNoDiagnosedConditions) {
-      for (const item of deduped.values()) {
-        const idx = mockConditions.findIndex(
-          (c) =>
-            c.patient_id === targetPatientId &&
-            c.condition.toLowerCase() === item.condition.toLowerCase()
-        );
-        if (idx >= 0) {
-          mockConditions[idx].condition_details = item.details;
-          if (item.notes) mockConditions[idx].diagnosed_notes = item.notes;
-        } else {
-          mockConditions.push({
-            id: `cond-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            patient_id: targetPatientId,
-            condition: item.condition,
-            ml_profile: null,
-            source: "patient_reported",
-            verification_status: "patient_reported",
-            condition_details: item.details,
-            diagnosed_notes: item.notes,
-            verified_by: null,
-            verified_at: null,
-            created_at: now,
-          });
-        }
-      }
-    }
+    // Evaluate all initial readings asynchronously before opening the synchronous SQLite transaction
+    const evaluatedInitials: Array<{
+      condKey: string;
+      cleanReadings: Record<string, string>;
+      evalRes: Awaited<ReturnType<typeof evaluateHealthReading>>;
+    }> = [];
 
     for (const entry of initialReadings) {
       const cleanReadings: Record<string, string> = {};
@@ -405,40 +254,143 @@ export async function savePatientProfile(req: AuthenticatedRequest, res: Respons
           ? "general"
           : normalizeConditionKey(entry.condition) || entry.condition;
 
-      mockReadings.unshift({
-        id: `reading-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        patient_id: targetPatientId,
-        condition: condKey,
-        readings: cleanReadings,
-        recorded_at: now,
-      });
+      const evalRes = await evaluateHealthReading(condKey, cleanReadings, demographics);
+      evaluatedInitials.push({ condKey, cleanReadings, evalRes });
+    }
 
-      if (cleanReadings.systolic && cleanReadings.diastolic) {
-        mockObservations.unshift({
-          id: `obs-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          patient_id: targetPatientId,
-          resource_type: "Observation",
-          fhir_resource: {
+    const now = new Date().toISOString();
+    const desiredKeys = new Set(Array.from(deduped.keys()));
+
+    const savedProfileRow = runInTransaction((txDb) => {
+      txDb
+        .prepare(
+          `INSERT INTO patient_profiles (
+            patient_id, onboarding_completed, has_no_diagnosed_conditions, demographics, general_notes, updated_at
+          ) VALUES (?, 1, ?, ?, ?, ?)
+          ON CONFLICT (patient_id) DO UPDATE SET
+            onboarding_completed = 1,
+            has_no_diagnosed_conditions = excluded.has_no_diagnosed_conditions,
+            demographics = excluded.demographics,
+            general_notes = excluded.general_notes,
+            updated_at = excluded.updated_at`
+        )
+        .run(
+          targetPatientId,
+          hasNoDiagnosedConditions ? 1 : 0,
+          JSON.stringify(demographics),
+          generalNotes,
+          now
+        );
+
+      const existingConds = txDb
+        .prepare(
+          "SELECT id, condition, verification_status FROM patient_conditions WHERE patient_id = ?"
+        )
+        .all(targetPatientId) as Array<{
+        id: string;
+        condition: string;
+        verification_status: string;
+      }>;
+
+      for (const existing of existingConds) {
+        if (
+          !desiredKeys.has(String(existing.condition).toLowerCase()) &&
+          existing.verification_status !== "doctor_verified"
+        ) {
+          txDb.prepare("DELETE FROM patient_conditions WHERE id = ?").run(existing.id);
+        }
+      }
+
+      if (hasNoDiagnosedConditions) {
+        txDb
+          .prepare(
+            "DELETE FROM patient_conditions WHERE patient_id = ? AND verification_status != 'doctor_verified'"
+          )
+          .run(targetPatientId);
+      } else {
+        const upsertCond = txDb.prepare(
+          `INSERT INTO patient_conditions (
+            id, patient_id, condition, source, verification_status, condition_details, diagnosed_notes, created_at
+          ) VALUES (?, ?, ?, 'patient_reported', 'patient_reported', ?, ?, ?)
+          ON CONFLICT (patient_id, condition) DO UPDATE SET
+            condition_details = excluded.condition_details,
+            diagnosed_notes = COALESCE(excluded.diagnosed_notes, patient_conditions.diagnosed_notes)`
+        );
+        for (const item of deduped.values()) {
+          upsertCond.run(
+            crypto.randomUUID(),
+            targetPatientId,
+            item.condition,
+            JSON.stringify(item.details || {}),
+            item.notes,
+            now
+          );
+        }
+      }
+
+      const insertReading = txDb.prepare(
+        `INSERT INTO health_readings (
+          id, patient_id, condition, readings, risk_level, risk_summary, missing_fields, evaluation_source, recorded_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      const insertObs = txDb.prepare(
+        `INSERT INTO fhir_observations (id, patient_id, resource_type, fhir_resource, created_at)
+         VALUES (?, ?, ?, ?, ?)`
+      );
+
+      for (const item of evaluatedInitials) {
+        const missingFields =
+          "missingFields" in item.evalRes ? JSON.stringify(item.evalRes.missingFields) : null;
+        insertReading.run(
+          `reading-${crypto.randomUUID().slice(0, 8)}`,
+          targetPatientId,
+          item.condKey,
+          JSON.stringify(item.cleanReadings),
+          item.evalRes.risk,
+          item.evalRes.message || null,
+          missingFields,
+          item.evalRes.source,
+          now
+        );
+
+        if (item.cleanReadings.systolic && item.cleanReadings.diastolic) {
+          const bpObservation = {
             resourceType: "Observation",
             status: "final",
             code: { text: "Blood Pressure" },
             subject: { reference: `Patient/${targetPatientId}` },
             component: [
-              { code: { text: "Systolic BP" }, valueQuantity: { value: Number(cleanReadings.systolic), unit: "mmHg" } },
-              { code: { text: "Diastolic BP" }, valueQuantity: { value: Number(cleanReadings.diastolic), unit: "mmHg" } },
+              {
+                code: { text: "Systolic BP" },
+                valueQuantity: { value: Number(item.cleanReadings.systolic), unit: "mmHg" },
+              },
+              {
+                code: { text: "Diastolic BP" },
+                valueQuantity: { value: Number(item.cleanReadings.diastolic), unit: "mmHg" },
+              },
             ],
             effectiveDateTime: now,
-          },
-          created_at: now,
-        });
+          };
+          insertObs.run(
+            crypto.randomUUID(),
+            targetPatientId,
+            "Observation",
+            JSON.stringify(bpObservation),
+            now
+          );
+        }
       }
-    }
 
-    const updatedConditions = mockConditions.filter((c) => c.patient_id === targetPatientId);
+      return txDb
+        .prepare("SELECT * FROM patient_profiles WHERE patient_id = ? LIMIT 1")
+        .get(targetPatientId);
+    });
+
+    const updatedConditions = fetchPatientConditions(targetPatientId);
     return res.json({
       message: "Patient health profile saved successfully",
       onboardingCompleted: true,
-      profile: savedProfile,
+      profile: hydrateProfileRow(savedProfileRow, targetPatientId),
       conditions: updatedConditions,
     });
   } catch (error) {
@@ -449,57 +401,41 @@ export async function savePatientProfile(req: AuthenticatedRequest, res: Respons
 
 export async function listDoctorPatients(_req: AuthenticatedRequest, res: Response) {
   try {
-    if (!useMockDb && pool) {
-      try {
-        const usersRes = await pool.query(
-          "SELECT id, name, email, created_at FROM users WHERE role = 'patient' ORDER BY created_at DESC"
-        );
-        const profilesRes = await pool.query("SELECT * FROM patient_profiles");
-        const condsRes = await pool.query("SELECT * FROM patient_conditions ORDER BY created_at ASC");
-        const readingsRes = await pool.query(
-          "SELECT * FROM health_readings ORDER BY recorded_at DESC"
-        );
+    const db = getDb();
+    const usersRows = db
+      .prepare("SELECT id, name, email, created_at FROM users WHERE role = 'patient' ORDER BY created_at DESC")
+      .all() as Array<{ id: string; name: string; email: string }>;
+    const profilesRows = db.prepare("SELECT * FROM patient_profiles").all();
+    const condsRows = db.prepare("SELECT * FROM patient_conditions ORDER BY created_at ASC").all();
+    const readingsRows = db
+      .prepare("SELECT * FROM health_readings ORDER BY recorded_at DESC")
+      .all();
 
-        const patients = usersRes.rows.map((u: any) => {
-          const uid = String(u.id);
-          const profile =
-            profilesRes.rows.find((p: any) => String(p.patient_id) === uid) || defaultProfile(uid);
-          const conditions = condsRes.rows.filter((c: any) => String(c.patient_id) === uid);
-          const patReadings = readingsRes.rows.filter((r: any) => String(r.patient_id) === uid);
-          return {
-            id: uid,
-            name: u.name,
-            email: u.email,
-            profile,
-            conditions,
-            readingCount: patReadings.length,
-            latestReading: patReadings[0] || null,
-          };
-        });
+    const patients = usersRows.map((u) => {
+      const uid = String(u.id);
+      const profRow = profilesRows.find((p: any) => idsMatch(String(p.patient_id), uid));
+      const profile = hydrateProfileRow(profRow, uid);
+      const conditions = condsRows
+        .filter((c: any) => idsMatch(String(c.patient_id), uid))
+        .map(hydrateConditionRow);
+      const patReadings = readingsRows
+        .filter((r: any) => idsMatch(String(r.patient_id), uid))
+        .map((r: any) => ({
+          ...r,
+          readings: parseJsonColumn(r.readings, {}),
+          missing_fields: parseJsonColumn(r.missing_fields, null),
+        }));
 
-        return res.json(patients);
-      } catch (err) {
-        console.warn("PG listDoctorPatients fallback:", err);
-      }
-    }
-
-    const patients = mockUsers
-      .filter((u) => u.role === "patient")
-      .map((u) => {
-        const profile =
-          mockProfiles.find((p) => p.patient_id === u.id) || defaultProfile(u.id);
-        const conditions = mockConditions.filter((c) => c.patient_id === u.id);
-        const patReadings = mockReadings.filter((r) => r.patient_id === u.id);
-        return {
-          id: u.id,
-          name: u.name,
-          email: u.email,
-          profile,
-          conditions,
-          readingCount: patReadings.length,
-          latestReading: patReadings[0] || null,
-        };
-      });
+      return {
+        id: uid,
+        name: u.name,
+        email: u.email,
+        profile,
+        conditions,
+        readingCount: patReadings.length,
+        latestReading: patReadings[0] || null,
+      };
+    });
 
     return res.json(patients);
   } catch (error) {

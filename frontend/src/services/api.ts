@@ -1,12 +1,16 @@
-const rawBaseUrl = (import.meta.env.VITE_API_URL || "").replace(/\/$/, "");
+const rawBaseUrl = (import.meta.env.VITE_API_URL || "").trim().replace(/\/$/, "");
 
-const isSinglePortPreview =
+const isLocalDevDefault =
+  rawBaseUrl === "http://localhost:5000" || rawBaseUrl === "http://127.0.0.1:5000";
+
+const shouldUseSameOrigin =
   typeof window !== "undefined" &&
-  (window.location.port === "3000" ||
-    (!["localhost", "127.0.0.1"].includes(window.location.hostname) &&
-      rawBaseUrl.includes("localhost")));
+  (!rawBaseUrl ||
+    window.location.port === "3000" ||
+    window.location.port === "5173" ||
+    isLocalDevDefault);
 
-export const API_BASE_URL = isSinglePortPreview ? "" : rawBaseUrl;
+export const API_BASE_URL = shouldUseSameOrigin ? "" : rawBaseUrl;
 
 let tokenGetter: () => string | null = () => null;
 
@@ -37,4 +41,24 @@ export async function apiFetch(
     headers,
     credentials: "include",
   });
+}
+
+export async function parseJsonResponse<T = any>(res: Response): Promise<T> {
+  const text = await res.text();
+  if (!text || !text.trim()) {
+    return {} as T;
+  }
+
+  const trimmed = text.trim();
+  if (trimmed.startsWith("<")) {
+    throw new Error(
+      `API returned HTML instead of JSON (HTTP ${res.status}). The backend server may still be starting or the route was not found.`
+    );
+  }
+
+  try {
+    return JSON.parse(trimmed) as T;
+  } catch {
+    throw new Error(`Invalid JSON response from server (HTTP ${res.status}).`);
+  }
 }

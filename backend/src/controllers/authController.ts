@@ -1,44 +1,43 @@
 import bcrypt from "bcryptjs";
+import crypto from "crypto";
 import type { Request, Response } from "express";
-import { normalizePatientIdForQuery, pool, useMockDb } from "../config/db.js";
+import { getDb, normalizePatientIdForQuery, runInTransaction } from "../config/db.js";
+import { env } from "../config/env.js";
 import {
   clearSessionCookie,
   createAuthToken,
   setSessionCookie,
   type AuthenticatedRequest,
 } from "../middleware/auth.js";
-import { mockProfiles, mockUsers } from "../models/mockStore.js";
-import type { User, UserRole } from "../models/types.js";
+import type { UserRole } from "../models/types.js";
 import { resolveEffectiveRole } from "../utils/roleUtils.js";
 
-async function getOnboardingCompleted(userId: string, role: UserRole): Promise<boolean> {
-  if (role !== "patient") return true;
+function hashResetCode(code: string): string {
+  return crypto.createHash("sha256").update(code.trim()).digest("hex");
+}
 
-  if (!useMockDb && pool) {
-    try {
-      const normalizedId = normalizePatientIdForQuery(userId);
-      const profRes = await pool.query(
-        "SELECT onboarding_completed FROM patient_profiles WHERE patient_id = $1 OR patient_id = $2 LIMIT 1",
-        [userId, normalizedId]
-      );
-      if (profRes.rows.length > 0) {
-        return Boolean(profRes.rows[0].onboarding_completed);
-      }
-      const condRes = await pool.query(
-        "SELECT 1 FROM patient_conditions WHERE patient_id::text = $1 OR patient_id::text = $2 LIMIT 1",
-        [userId, normalizedId]
-      );
-      if (condRes.rows.length > 0) {
-        return true;
-      }
-      return false;
-    } catch (err) {
-      console.warn("PG onboarding status check fallback:", err);
-    }
+function getOnboardingCompleted(userId: string, role: UserRole): boolean {
+  if (role !== "patient") return true;
+  const db = getDb();
+  const normalizedId = normalizePatientIdForQuery(userId);
+
+  const prof = db
+    .prepare(
+      "SELECT onboarding_completed FROM patient_profiles WHERE patient_id = ? OR patient_id = ? LIMIT 1"
+    )
+    .get(userId, normalizedId) as { onboarding_completed?: number } | undefined;
+
+  if (prof !== undefined) {
+    return Boolean(prof.onboarding_completed);
   }
 
-  const profile = mockProfiles.find((p) => p.patient_id === userId);
-  return Boolean(profile?.onboarding_completed);
+  const cond = db
+    .prepare(
+      "SELECT 1 AS ok FROM patient_conditions WHERE patient_id = ? OR patient_id = ? LIMIT 1"
+    )
+    .get(userId, normalizedId);
+
+  return Boolean(cond);
 }
 
 export async function signup(req: Request, res: Response) {
@@ -59,84 +58,40 @@ export async function signup(req: Request, res: Response) {
 
     const cleanName = String(name).trim();
     const cleanEmail = String(email).trim().toLowerCase();
+    const db = getDb();
 
-    if (!useMockDb && pool) {
-      try {
-        const existing = await pool.query(
-          "SELECT id FROM users WHERE LOWER(email) = LOWER($1)",
-          [cleanEmail]
-        );
-        if (existing.rows.length > 0) {
-          return res.status(409).json({ message: "Email already registered" });
-        }
-        const passwordHash = await bcrypt.hash(password, 10);
-        const result = await pool.query(
-          `INSERT INTO users (name, email, password_hash, role)
-           VALUES ($1, $2, $3, 'patient')
-           RETURNING id, name, email, role, created_at`,
-          [cleanName, cleanEmail, passwordHash]
-        );
-        const createdUser = result.rows[0];
-        await pool.query(
-          `INSERT INTO patient_profiles (patient_id, onboarding_completed, has_no_diagnosed_conditions, demographics)
-           VALUES ($1, FALSE, FALSE, '{}'::jsonb)
-           ON CONFLICT (patient_id) DO NOTHING`,
-          [String(createdUser.id)]
-        );
-
-        const token = createAuthToken({
-          id: String(createdUser.id),
-          name: createdUser.name,
-          email: createdUser.email,
-          role: "patient",
-        });
-        setSessionCookie(req, res, token);
-
-        return res.status(201).json({
-          message: "Patient account created successfully",
-          user: {
-            id: String(createdUser.id),
-            name: createdUser.name,
-            email: createdUser.email,
-            role: "patient",
-            created_at: createdUser.created_at,
-          },
-          onboardingCompleted: false,
-          token,
-        });
-      } catch (err) {
-        console.warn("Falling back to mock signup:", err);
-      }
-    }
-
-    const existingUser = mockUsers.find((u) => u.email.toLowerCase() === cleanEmail);
-    if (existingUser) {
+    const existing = db
+      .prepare("SELECT id FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1")
+      .get(cleanEmail);
+    if (existing) {
       return res.status(409).json({ message: "Email already registered" });
     }
 
-    const passwordHash = await bcrypt.hash(password, 10);
-    const newUser: User = {
-      id: `user-${Date.now()}`,
-      name: cleanName,
-      email: cleanEmail,
-      password_hash: passwordHash,
-      role: "patient",
-      created_at: new Date().toISOString(),
-    };
-    mockUsers.push(newUser);
-    mockProfiles.push({
-      patient_id: newUser.id,
-      onboarding_completed: false,
-      has_no_diagnosed_conditions: false,
-      demographics: {},
-      general_notes: null,
-      updated_at: new Date().toISOString(),
+    const passwordHash = await bcrypt.hash(String(password), 10);
+    const userId = crypto.randomUUID();
+    const now = new Date().toISOString();
+
+    runInTransaction((txDb) => {
+      txDb
+        .prepare(
+          "INSERT INTO users (id, name, email, password_hash, role, created_at) VALUES (?, ?, ?, ?, 'patient', ?)"
+        )
+        .run(userId, cleanName, cleanEmail, passwordHash, now);
+
+      txDb
+        .prepare(
+          `INSERT INTO patient_profiles (
+            patient_id, onboarding_completed, has_no_diagnosed_conditions, demographics, updated_at
+          ) VALUES (?, 0, 0, '{}', ?)
+          ON CONFLICT (patient_id) DO NOTHING`
+        )
+        .run(userId, now);
     });
 
     const token = createAuthToken({
-      id: newUser.id,
-      name: newUser.name,
-      email: newUser.email,
+      id: userId,
+      name: cleanName,
+      email: cleanEmail,
       role: "patient",
     });
     setSessionCookie(req, res, token);
@@ -144,11 +99,11 @@ export async function signup(req: Request, res: Response) {
     return res.status(201).json({
       message: "Patient account created successfully",
       user: {
-        id: newUser.id,
-        name: newUser.name,
-        email: newUser.email,
-        role: newUser.role,
-        created_at: newUser.created_at,
+        id: userId,
+        name: cleanName,
+        email: cleanEmail,
+        role: "patient",
+        created_at: now,
       },
       onboardingCompleted: false,
       token,
@@ -169,60 +124,30 @@ export async function login(req: Request, res: Response) {
       });
     }
 
-    const cleanEmail = String(email).trim();
+    const cleanEmail = String(email).trim().toLowerCase();
+    const db = getDb();
+    const user = db
+      .prepare(
+        "SELECT id, name, email, password_hash, role FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1"
+      )
+      .get(cleanEmail) as
+      | { id: string; name: string; email: string; password_hash: string; role: string }
+      | undefined;
 
-    if (!useMockDb && pool) {
-      try {
-        const result = await pool.query(
-          "SELECT id, name, email, password_hash, role FROM users WHERE LOWER(email) = LOWER($1)",
-          [cleanEmail]
-        );
-        if (result.rows.length > 0) {
-          const user = result.rows[0];
-          const isBcrypt = typeof user.password_hash === "string" && user.password_hash.startsWith("$2");
-          const match = isBcrypt
-            ? await bcrypt.compare(password, user.password_hash)
-            : password === user.password_hash;
-
-          if (!match) {
-            return res.status(401).json({ message: "Invalid email or password" });
-          }
-
-          const role = resolveEffectiveRole(user.role, user.email, user.name);
-          const onboardingCompleted = await getOnboardingCompleted(String(user.id), role);
-          const sessionUser = {
-            id: String(user.id),
-            name: user.name,
-            email: user.email,
-            role,
-          };
-          const token = createAuthToken(sessionUser);
-          setSessionCookie(req, res, token);
-
-          return res.json({
-            message: "Login successful",
-            user: sessionUser,
-            onboardingCompleted,
-            token,
-          });
-        }
-      } catch (err) {
-        console.warn("Falling back to mock login:", err);
-      }
-    }
-
-    const user = mockUsers.find((u) => u.email.toLowerCase() === cleanEmail.toLowerCase());
     if (!user) {
       return res.status(401).json({ message: "Invalid email or password" });
     }
 
-    const passwordMatch = await bcrypt.compare(password, user.password_hash);
-    if (!passwordMatch) {
+    const isBcrypt =
+      typeof user.password_hash === "string" && user.password_hash.startsWith("$2");
+    const match = isBcrypt ? await bcrypt.compare(String(password), user.password_hash) : false;
+
+    if (!match) {
       return res.status(401).json({ message: "Invalid email or password" });
     }
 
-    const role = resolveEffectiveRole(user.role, user.email, user.name);
-    const onboardingCompleted = await getOnboardingCompleted(user.id, role);
+    const role = resolveEffectiveRole(user.role);
+    const onboardingCompleted = getOnboardingCompleted(user.id, role);
     const sessionUser = {
       id: user.id,
       name: user.name,
@@ -249,10 +174,7 @@ export async function getMe(req: AuthenticatedRequest, res: Response) {
     return res.status(401).json({ message: "Not authenticated" });
   }
 
-  const onboardingCompleted = await getOnboardingCompleted(
-    req.authUser.id,
-    req.authUser.role
-  );
+  const onboardingCompleted = getOnboardingCompleted(req.authUser.id, req.authUser.role);
 
   return res.json({
     user: {
@@ -270,37 +192,94 @@ export function logout(req: Request, res: Response) {
   return res.json({ message: "Signed out successfully" });
 }
 
+export async function requestPasswordReset(req: Request, res: Response) {
+  try {
+    const cleanEmail = String(req.body?.email || "").trim().toLowerCase();
+    if (!cleanEmail) {
+      return res.status(400).json({ message: "Email address is required" });
+    }
+
+    const db = getDb();
+    const user = db
+      .prepare("SELECT id FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1")
+      .get(cleanEmail);
+    if (!user) {
+      return res.status(404).json({ message: "No account found with that email address" });
+    }
+
+    const code = String(crypto.randomInt(100000, 999999));
+    const codeHash = hashResetCode(code);
+    const expiresAt = Date.now() + 15 * 60 * 1000;
+    const now = new Date().toISOString();
+
+    db.prepare(
+      `INSERT INTO password_resets (email, code_hash, expires_at, created_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT (email) DO UPDATE SET
+         code_hash = excluded.code_hash,
+         expires_at = excluded.expires_at,
+         created_at = excluded.created_at`
+    ).run(cleanEmail, codeHash, expiresAt, now);
+
+    const response: Record<string, any> = {
+      message: "Verification code issued. Enter the 6-digit code to set a new password.",
+    };
+    if (env.nodeEnv !== "production") {
+      // Exposed only in non-production preview since no external SMTP relay is configured
+      response.devResetCode = code;
+    }
+    return res.json(response);
+  } catch (error) {
+    console.error("Forgot password error:", error);
+    return res.status(500).json({ message: "Unable to initiate password reset" });
+  }
+}
+
 export async function resetPassword(req: Request, res: Response) {
   try {
-    const { email, newPassword } = req.body;
-    if (!email || !newPassword) {
-      return res.status(400).json({ message: "Email and new password are required" });
+    const { email, resetCode, newPassword } = req.body;
+    const cleanEmail = String(email || "").trim().toLowerCase();
+
+    if (!cleanEmail || !resetCode || !newPassword) {
+      return res.status(400).json({
+        message: "Email, verification code, and new password are required",
+      });
     }
     if (String(newPassword).length < 6) {
       return res.status(400).json({ message: "New password must be at least 6 characters" });
     }
 
-    const passwordHash = await bcrypt.hash(newPassword, 10);
+    const db = getDb();
+    const entry = db
+      .prepare("SELECT email, code_hash, expires_at FROM password_resets WHERE email = ? LIMIT 1")
+      .get(cleanEmail) as { email: string; code_hash: string; expires_at: number } | undefined;
 
-    if (!useMockDb && pool) {
-      try {
-        const result = await pool.query(
-          "UPDATE users SET password_hash = $1 WHERE LOWER(email) = LOWER($2) RETURNING id, email",
-          [passwordHash, String(email).trim()]
-        );
-        if (result.rows.length > 0) {
-          return res.json({ message: "Password updated successfully. You can now sign in." });
-        }
-      } catch (err) {
-        console.warn("PG password reset failed, checking mock:", err);
+    if (!entry || Date.now() > entry.expires_at) {
+      if (entry) {
+        db.prepare("DELETE FROM password_resets WHERE email = ?").run(cleanEmail);
       }
+      return res.status(400).json({ message: "Verification code is invalid or has expired" });
     }
 
-    const user = mockUsers.find((u) => u.email.toLowerCase() === String(email).trim().toLowerCase());
-    if (!user) {
+    const supplied = Buffer.from(hashResetCode(String(resetCode)));
+    const expected = Buffer.from(entry.code_hash);
+    if (supplied.length !== expected.length || !crypto.timingSafeEqual(supplied, expected)) {
+      return res.status(403).json({ message: "Invalid verification code" });
+    }
+
+    const passwordHash = await bcrypt.hash(String(newPassword), 10);
+
+    const updated = runInTransaction((txDb) => {
+      txDb.prepare("DELETE FROM password_resets WHERE email = ?").run(cleanEmail);
+      return txDb
+        .prepare("UPDATE users SET password_hash = ? WHERE LOWER(email) = LOWER(?)")
+        .run(passwordHash, cleanEmail);
+    });
+
+    if (updated.changes === 0) {
       return res.status(404).json({ message: "No account found with that email address" });
     }
-    user.password_hash = passwordHash;
+
     return res.json({ message: "Password updated successfully. You can now sign in." });
   } catch (error) {
     console.error("Password reset error:", error);
@@ -310,23 +289,10 @@ export async function resetPassword(req: Request, res: Response) {
 
 export async function listDoctors(_req: Request, res: Response) {
   try {
-    if (!useMockDb && pool) {
-      try {
-        const result = await pool.query(
-          "SELECT id, name, email FROM users WHERE role = 'doctor'"
-        );
-        if (result.rows.length > 0) {
-          return res.json(result.rows);
-        }
-      } catch (err) {
-        console.warn("PG doctor fetch error, using mock:", err);
-      }
-    }
-
-    const doctors = mockUsers
-      .filter((u) => u.role === "doctor")
-      .map(({ id, name, email }) => ({ id, name, email }));
-
+    const db = getDb();
+    const doctors = db
+      .prepare("SELECT id, name, email FROM users WHERE role = 'doctor' ORDER BY name ASC")
+      .all();
     return res.json(doctors);
   } catch (error) {
     console.error("Error fetching doctors:", error);

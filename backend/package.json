@@ -7,22 +7,23 @@
     "dev": "tsx watch src/server.ts",
     "start": "tsx src/server.ts",
     "build": "tsc",
+    "migrate:pg-to-sqlite": "tsx src/scripts/migratePgToSqlite.ts",
     "lint": "tsc --noEmit"
   },
   "dependencies": {
+    "@types/better-sqlite3": "^9.6.0",
     "axios": "^1.20.0",
     "bcryptjs": "^3.0.2",
+    "better-sqlite3": "^13.2.0",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
-    "express": "^4.21.2",
-    "pg": "^8.13.1"
+    "express": "^4.21.2"
   },
   "devDependencies": {
     "@types/bcryptjs": "^2.4.6",
     "@types/cors": "^2.8.17",
     "@types/express": "^4.17.21",
     "@types/node": "^22.13.1",
-    "@types/pg": "^8.11.11",
     "tsx": "^4.19.2",
     "typescript": "~5.7.2"
   }

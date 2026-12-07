@@ -1,4 +1,4 @@
-export type UserRole = "patient" | "doctor" | "admin" | "lab_technician";
+export type UserRole = "patient" | "doctor" | "admin";
 
 export type ConditionVerificationStatus = "patient_reported" | "doctor_verified";
 
@@ -56,6 +56,10 @@ export interface HealthReading {
   condition: string;
   readings: any;
   recorded_at: string;
+  risk_level?: "Low" | "Moderate" | "High" | "Incomplete" | null;
+  risk_summary?: string | null;
+  missing_fields?: string[] | null;
+  evaluation_source?: string | null;
 }
 
 export interface MLPredictionRecord {
@@ -65,9 +69,10 @@ export interface MLPredictionRecord {
   model_name: string;
   inputs: Record<string, any>;
   prediction: number;
-  probability: number;
+  probability: number | null;
   risk: string;
   message: string | null;
+  source?: string;
   created_at: string;
 }
 
@@ -105,6 +110,7 @@ export interface LabReport {
   result_summary: string | null;
   result_values: Record<string, string> | null;
   report_file_name: string | null;
+  report_file_path?: string | null;
   report_file_data: string | null;
   requested_at: string;
   completed_at: string | null;

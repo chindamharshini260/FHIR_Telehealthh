@@ -9,6 +9,8 @@ frontend/.env
 backend/.env
 !frontend/.env.example
 !backend/.env.example
+.auth_secret
+backend/data/
 
 venv/
 ml-services/venv/

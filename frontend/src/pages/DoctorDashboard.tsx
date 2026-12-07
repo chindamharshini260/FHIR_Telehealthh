@@ -28,23 +28,30 @@ import { StatusBadge } from "../components/StatusBadge";
 import { useAuth } from "../context/AuthContext";
 import { useToast } from "../context/ToastContext";
 import {
-  evaluateRecordRisk,
+  checkDiabetesMlReadiness,
+  checkHeartDiseaseUciReadiness,
+  checkHypertensionMlReadiness,
   getConditionName,
   getRoleHomeRoute,
   getVitalLabel,
   getVitalUnit,
+  resolveReadingRisk,
+  type RiskLevel,
 } from "../utils/clinical";
-import { apiFetch } from "../services/api";
+import { apiFetch, parseJsonResponse } from "../services/api";
 import {
   fetchDoctorPatients,
   fetchPatientProfile,
   verifyCondition,
   type DoctorPatientSummary,
+  type PatientDemographics,
   type PatientProfileBundle,
 } from "../services/profileService";
 import {
   fetchMlHistory,
+  runMlAssessment,
   type MLPredictionHistoryItem,
+  type MlEndpoint,
 } from "../services/mlService";
 
 type HealthRecord = {
@@ -54,6 +61,9 @@ type HealthRecord = {
   condition: string;
   readings: Record<string, string | number>;
   ml_profile?: Record<string, string | number> | null;
+  demographics?: PatientDemographics | null;
+  risk_level?: RiskLevel | null;
+  risk_summary?: string | null;
   recorded_at: string;
 };
 
@@ -76,11 +86,12 @@ type ClinicalNote = {
 
 type MLResult = {
   disease: string;
-  prediction: number;
-  probability: number;
+  prediction: number | null;
+  probability: number | null;
   risk: string;
   message?: string;
   disclaimer?: string;
+  source?: string;
 };
 
 function DoctorDashboard() {
@@ -118,6 +129,29 @@ function DoctorDashboard() {
   const [diabetesMlResult, setDiabetesMlResult] = useState<MLResult | null>(null);
   const [diabetesMlLoading, setDiabetesMlLoading] = useState(false);
   const [diabetesMlResultRecordId, setDiabetesMlResultRecordId] = useState<string | null>(null);
+
+  const [conditionAssessments, setConditionAssessments] = useState<
+    Record<string, { recordId: string; result: MLResult }>
+  >({});
+  const [conditionLoadingKey, setConditionLoadingKey] = useState<string | null>(null);
+
+  // UCI Heart Disease Workup Modal (only prompted when real stress-test metrics are absent)
+  const [uciModalRecord, setUciModalRecord] = useState<HealthRecord | null>(null);
+  const [uciForm, setUciForm] = useState<Record<string, string>>({
+    age: "",
+    sex: "",
+    cp: "",
+    trestbps: "",
+    chol: "",
+    fbs: "",
+    restecg: "",
+    thalach: "",
+    exang: "",
+    oldpeak: "",
+    slope: "",
+    ca: "",
+    thal: "",
+  });
 
   // Clinical Note Form
   const [notePatientId, setNotePatientId] = useState("");
@@ -157,11 +191,11 @@ function DoctorDashboard() {
 
         let loadedRecords: HealthRecord[] = [];
         if (recRes.ok) {
-          loadedRecords = await recRes.json();
+          loadedRecords = await parseJsonResponse(recRes);
           setRecords(loadedRecords);
         }
         if (notesRes.ok) {
-          setNotes(await notesRes.json());
+          setNotes(await parseJsonResponse(notesRes));
         }
         setDoctorPatients(rosterRes);
 
@@ -267,7 +301,7 @@ function DoctorDashboard() {
     setFhirLoading(true);
     try {
       const response = await apiFetch("/api/fhir-observations");
-      const data = await response.json();
+      const data = await parseJsonResponse(response);
       if (!response.ok) {
         showToast(data.message || "Failed to fetch FHIR records.", "error");
         return;
@@ -282,158 +316,260 @@ function DoctorDashboard() {
     }
   };
 
-  // ML Prediction Handlers
+  const getPatientDemoAndConditions = (record: HealthRecord) => {
+    const rosterPatient = doctorPatients.find((p) => p.id === record.patient_id);
+    const demo =
+      record.demographics ||
+      rosterPatient?.profile?.demographics ||
+      (selectedPatient === record.patient_id
+        ? selectedProfileBundle?.profile?.demographics
+        : undefined);
+    const patientRecords = records.filter((r) => r.patient_id === record.patient_id);
+    const condObjs =
+      rosterPatient?.conditions ||
+      (selectedPatient === record.patient_id ? selectedProfileBundle?.conditions : []) ||
+      [];
+    return { demo, patientRecords, condObjs };
+  };
+
+  // ML Prediction Handlers (zero synthetic defaults; require real patient measurements)
   const predictHeartDisease = async (record: HealthRecord) => {
+    const { demo } = getPatientDemoAndConditions(record);
+    const readiness = checkHeartDiseaseUciReadiness(
+      record.patient_id,
+      demo,
+      record.readings || {}
+    );
+
+    if (!readiness.ready || !readiness.payload) {
+      const r = record.readings || {};
+      const resolvedAge = r.age ?? demo?.age ?? "";
+      const resolvedSex =
+        r.sex !== undefined
+          ? String(r.sex)
+          : demo?.biological_sex === "Male"
+          ? "1"
+          : demo?.biological_sex === "Female"
+          ? "0"
+          : "";
+      const resolvedBp = r.trestbps ?? r.systolic ?? "";
+
+      setUciForm({
+        age: resolvedAge !== "" && resolvedAge !== null ? String(resolvedAge) : "",
+        sex: resolvedSex,
+        cp: r.cp !== undefined ? String(r.cp) : "",
+        trestbps: resolvedBp !== "" && resolvedBp !== null ? String(resolvedBp) : "",
+        chol: r.chol !== undefined ? String(r.chol) : "",
+        fbs: r.fbs !== undefined ? String(r.fbs) : "",
+        restecg: r.restecg !== undefined ? String(r.restecg) : "",
+        thalach: r.thalach !== undefined ? String(r.thalach) : "",
+        exang: r.exang !== undefined ? String(r.exang) : "",
+        oldpeak: r.oldpeak !== undefined ? String(r.oldpeak) : "",
+        slope: r.slope !== undefined ? String(r.slope) : "",
+        ca: r.ca !== undefined ? String(r.ca) : "",
+        thal: r.thal !== undefined ? String(r.thal) : "",
+      });
+      setUciModalRecord(record);
+      return;
+    }
+
     try {
       setMlLoading(true);
       setMlResult(null);
-      const r = record.readings || {};
-      const mlInput = {
-        patientId: record.patient_id,
-        age: Number(r.age || 55),
-        sex: Number(r.sex || 1),
-        cp: Number(r.cp || 1),
-        trestbps: Number(r.systolic || 120),
-        chol: Number(r.chol || 200),
-        fbs: Number(r.fbs || 0),
-        restecg: Number(r.restecg || 0),
-        thalach: Number(r.thalach || r.heartRate || 72),
-        exang: Number(r.exang || 0),
-        oldpeak: Number(r.oldpeak || 0),
-        slope: Number(r.slope || 1),
-        ca: Number(r.ca || 0),
-        thal: Number(r.thal || 3),
-      };
+      const data = await runMlAssessment("/api/ml/heart-disease", readiness.payload);
+      setMlResult(data.prediction);
+      setMlResultRecordId(record.id);
+      if (data.savedRecord && selectedPatient === record.patient_id) {
+        setSelectedMlHistory((prev) => [data.savedRecord!, ...prev]);
+      }
+    } catch (err: any) {
+      showToast(err?.message || "Unable to calculate heart disease ML risk.", "error");
+    } finally {
+      setMlLoading(false);
+    }
+  };
 
-      const res = await apiFetch("/api/ml/heart-disease", {
+  const submitUciHeartDiseaseAssessment = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!uciModalRecord) return;
+
+    const requiredKeys = [
+      "age",
+      "sex",
+      "cp",
+      "trestbps",
+      "chol",
+      "fbs",
+      "restecg",
+      "thalach",
+      "exang",
+      "oldpeak",
+      "slope",
+      "ca",
+      "thal",
+    ];
+    const missing = requiredKeys.filter((k) => uciForm[k].trim() === "");
+    if (missing.length > 0) {
+      showToast(`Enter all required UCI cardiology inputs: ${missing.join(", ")}`, "error");
+      return;
+    }
+
+    const payload: Record<string, any> = { patientId: uciModalRecord.patient_id };
+    for (const k of requiredKeys) {
+      payload[k] = Number(uciForm[k]);
+    }
+
+    try {
+      setMlLoading(true);
+      const data = await runMlAssessment("/api/ml/heart-disease", payload);
+      setMlResult(data.prediction);
+      setMlResultRecordId(uciModalRecord.id);
+      if (data.savedRecord && selectedPatient === uciModalRecord.patient_id) {
+        setSelectedMlHistory((prev) => [data.savedRecord!, ...prev]);
+      }
+      setUciModalRecord(null);
+      showToast(`Heart Disease ML assessment completed (${data.prediction.risk} Risk).`, "success");
+    } catch (err: any) {
+      showToast(err?.message || "Unable to run Heart Disease ML assessment.", "error");
+    } finally {
+      setMlLoading(false);
+    }
+  };
+
+  const runTelehealthCardiacTriage = async (record: HealthRecord) => {
+    try {
+      setMlLoading(true);
+      const res = await apiFetch("/api/risk/evaluate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(mlInput),
+        body: JSON.stringify({
+          patientId: record.patient_id,
+          condition: "heart_disease",
+          readings: record.readings || {},
+          save: true,
+        }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.message || "ML prediction failed");
+      const data = await parseJsonResponse(res);
+      if (!res.ok) {
+        throw new Error(data.message || "Telehealth triage failed");
+      }
       setMlResult(data.prediction);
       setMlResultRecordId(record.id);
       if (data.savedRecord && selectedPatient === record.patient_id) {
         setSelectedMlHistory((prev) => [data.savedRecord, ...prev]);
       }
-    } catch (err) {
-      console.error("ML prediction error:", err);
-      showToast("Unable to calculate heart disease ML risk.", "error");
+      setUciModalRecord(null);
+      showToast(`Cardiac telemetry triage completed (${data.prediction.risk} Risk).`, "success");
+    } catch (err: any) {
+      showToast(err?.message || "Unable to evaluate cardiac telemetry.", "error");
     } finally {
       setMlLoading(false);
     }
   };
 
   const predictHypertension = async (record: HealthRecord) => {
+    const { demo, patientRecords, condObjs } = getPatientDemoAndConditions(record);
+    const hCond = condObjs.find((c) => c.condition.toLowerCase() === "hypertension");
+    const readiness = checkHypertensionMlReadiness(
+      record.patient_id,
+      demo,
+      [record, ...patientRecords.filter((r) => r.id !== record.id)],
+      record.ml_profile || hCond?.ml_profile,
+      condObjs.map((c) => c.condition)
+    );
+
+    if (!readiness.ready || !readiness.payload) {
+      showToast(
+        `Cannot run Hypertension ML without: ${readiness.missing.join(", ")}`,
+        "error"
+      );
+      return;
+    }
+
     try {
       setHypertensionMlLoading(true);
       setHypertensionMlResult(null);
-      const r = record.readings || {};
-      const profile = record.ml_profile || {};
-      const rosterPatient = doctorPatients.find((p) => p.id === record.patient_id);
-      const demo = rosterPatient?.profile?.demographics;
-
-      const male =
-        profile.male !== undefined
-          ? Number(profile.male)
-          : demo?.biological_sex === "Male"
-          ? 1
-          : 0;
-      const age = Number(profile.age ?? demo?.age ?? 45);
-      const heightM = (Number(demo?.height_cm) || 170) / 100;
-      const weightKg = Number(demo?.weight_kg) || 70;
-      const computedBmi = Number((weightKg / (heightM * heightM)).toFixed(1));
-
-      const mlInput = {
-        patientId: record.patient_id,
-        male,
-        age,
-        currentSmoker: Number(
-          profile.currentSmoker ?? (demo?.smoking_history === "current" ? 1 : 0)
-        ),
-        cigsPerDay: Number(profile.cigsPerDay ?? 0),
-        BPMeds: Number(profile.BPMeds ?? 0),
-        diabetes: Number(profile.diabetes ?? 0),
-        totChol: Number(profile.totChol ?? 195),
-        sysBP: Number(r.systolic || 120),
-        diaBP: Number(r.diastolic || 80),
-        BMI: Number(profile.BMI ?? computedBmi),
-        heartRate: Number(r.heartRate || 72),
-        glucose: Number(profile.glucose ?? r.glucose ?? 95),
-      };
-
-      const res = await apiFetch("/api/ml/hypertension", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(mlInput),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.message || "Hypertension ML failed");
+      const data = await runMlAssessment("/api/ml/hypertension", readiness.payload);
       setHypertensionMlResult(data.prediction);
       setHypertensionMlResultRecordId(record.id);
       if (data.savedRecord && selectedPatient === record.patient_id) {
-        setSelectedMlHistory((prev) => [data.savedRecord, ...prev]);
+        setSelectedMlHistory((prev) => [data.savedRecord!, ...prev]);
       }
-    } catch (err) {
-      console.error("Hypertension ML error:", err);
-      showToast("Unable to calculate hypertension ML risk.", "error");
+    } catch (err: any) {
+      showToast(err?.message || "Unable to calculate hypertension ML risk.", "error");
     } finally {
       setHypertensionMlLoading(false);
     }
   };
 
   const predictDiabetes = async (record: HealthRecord) => {
+    const { demo, patientRecords, condObjs } = getPatientDemoAndConditions(record);
+    const readiness = checkDiabetesMlReadiness(
+      record.patient_id,
+      demo,
+      [record, ...patientRecords.filter((r) => r.id !== record.id)],
+      condObjs.map((c) => c.condition)
+    );
+
+    if (!readiness.ready || !readiness.payload) {
+      showToast(
+        `Cannot run Diabetes ML without: ${readiness.missing.join(", ")}`,
+        "error"
+      );
+      return;
+    }
+
     try {
       setDiabetesMlLoading(true);
       setDiabetesMlResult(null);
-      const r = record.readings || {};
-      const profile = record.ml_profile || {};
-      const rosterPatient = doctorPatients.find((p) => p.id === record.patient_id);
-      const demo = rosterPatient?.profile?.demographics;
-
-      const heightM = (Number(r.height || demo?.height_cm) || 170) / 100;
-      const weightKg = Number(r.weight || demo?.weight_kg) || 70;
-      const bmi = Number(
-        r.bmi || (weightKg / (heightM * heightM)).toFixed(1)
-      );
-
-      const gender =
-        demo?.biological_sex === "Male" || profile.male === 1 ? "Male" : "Female";
-
-      const mlInput = {
-        patientId: record.patient_id,
-        gender,
-        age: Number(profile.age || demo?.age || 45),
-        hypertension:
-          profile.BPMeds === 1 || Number(r.systolic || 120) >= 140 ? 1 : 0,
-        heart_disease: 0,
-        smoking_history:
-          r.smoking_history ||
-          demo?.smoking_history ||
-          (profile.currentSmoker === 1 ? "current" : "never"),
-        bmi,
-        HbA1c_level: Number(r.hba1c || 5.8),
-        blood_glucose_level: Number(r.glucose || 110),
-      };
-
-      const res = await apiFetch("/api/ml/diabetes", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(mlInput),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.message || "Diabetes ML failed");
+      const data = await runMlAssessment("/api/ml/diabetes", readiness.payload);
       setDiabetesMlResult(data.prediction);
       setDiabetesMlResultRecordId(record.id);
       if (data.savedRecord && selectedPatient === record.patient_id) {
-        setSelectedMlHistory((prev) => [data.savedRecord, ...prev]);
+        setSelectedMlHistory((prev) => [data.savedRecord!, ...prev]);
       }
-    } catch (err) {
-      console.error("Diabetes ML error:", err);
-      showToast("Unable to calculate diabetes ML risk.", "error");
+    } catch (err: any) {
+      showToast(err?.message || "Unable to calculate diabetes ML risk.", "error");
     } finally {
       setDiabetesMlLoading(false);
+    }
+  };
+
+  const evaluateConditionEngine = async (record: HealthRecord, condKey: string) => {
+    const endpointMap: Record<string, MlEndpoint> = {
+      copd: "/api/ml/copd",
+      asthma: "/api/ml/asthma",
+      ckd: "/api/ml/ckd",
+      obesity: "/api/ml/obesity",
+      thyroid: "/api/ml/thyroid",
+    };
+    const endpoint = endpointMap[condKey];
+    if (!endpoint) return;
+
+    const { demo } = getPatientDemoAndConditions(record);
+    const payload: Record<string, any> = {
+      patientId: record.patient_id,
+      ...(record.readings || {}),
+    };
+    if (condKey === "obesity" && !payload.bmi && demo?.weight_kg && demo?.height_cm) {
+      payload.weight = payload.weight ?? demo.weight_kg;
+      payload.height = payload.height ?? demo.height_cm;
+    }
+
+    setConditionLoadingKey(record.id);
+    try {
+      const data = await runMlAssessment(endpoint, payload);
+      setConditionAssessments((prev) => ({
+        ...prev,
+        [condKey]: { recordId: record.id, result: data.prediction },
+      }));
+      if (data.savedRecord && selectedPatient === record.patient_id) {
+        setSelectedMlHistory((prev) => [data.savedRecord!, ...prev]);
+      }
+    } catch (err: any) {
+      showToast(err?.message || `Unable to evaluate ${getConditionName(condKey)} risk.`, "error");
+    } finally {
+      setConditionLoadingKey(null);
     }
   };
 
@@ -462,7 +598,7 @@ function DoctorDashboard() {
         showToast("Failed to save clinical note.", "error");
         return;
       }
-      const created = await res.json();
+      const created = await parseJsonResponse(res);
       setNotes((prev) => [created, ...prev]);
       setNoteText("");
       setRecommendationText("");
@@ -503,7 +639,7 @@ function DoctorDashboard() {
         showToast("Unable to submit laboratory order.", "error");
         return;
       }
-      showToast("Laboratory order dispatched to Lab Technician queue.", "success");
+      showToast("Laboratory order recorded and shared with patient care team.", "success");
       setLabModalOpen(false);
       setLabTestName("");
       setLabNotes("");
@@ -600,7 +736,7 @@ function DoctorDashboard() {
   }, [records, selectedPatient, selectedCondition, searchQuery]);
 
   const highRiskRecords = useMemo(
-    () => records.filter((r) => evaluateRecordRisk(r.condition, r.readings) === "High").length,
+    () => records.filter((r) => resolveReadingRisk(r) === "High").length,
     [records]
   );
 
@@ -641,13 +777,19 @@ function DoctorDashboard() {
         <div>
           <div className="text-[11px] text-[#64748B]">Probability</div>
           <div className="text-sm font-bold text-[#163B65] font-mono tabular-nums">
-            {result.probability}%
+            {result.probability !== null && result.probability !== undefined
+              ? `${result.probability}%`
+              : "Guideline Engine"}
           </div>
         </div>
         <div>
           <div className="text-[11px] text-[#64748B]">Classification</div>
           <div className="text-sm font-bold text-[#163B65]">
-            {result.prediction === 1 ? "Elevated" : "Baseline"}
+            {result.prediction === 1
+              ? "Elevated"
+              : result.prediction === 0
+              ? "Baseline"
+              : result.risk}
           </div>
         </div>
       </div>
@@ -798,7 +940,7 @@ function DoctorDashboard() {
             <div className="divide-y divide-[#E2E8F0]">
               {filteredPatients.map((p) => {
                 const risk = p.latestRecord
-                  ? evaluateRecordRisk(p.latestRecord.condition, p.latestRecord.readings)
+                  ? resolveReadingRisk(p.latestRecord)
                   : "Monitoring";
                 const isSelected = selectedPatient === p.id;
                 const condSummary = p.hasNoDiagnosed
@@ -1060,7 +1202,9 @@ function DoctorDashboard() {
                         </div>
                         <div className="mt-1.5 flex items-center justify-between text-xs text-[#64748B]">
                           <span className="font-mono tabular-nums text-[#1E293B]">
-                            Probability: {item.probability}%
+                            {item.probability !== null && item.probability !== undefined
+                              ? `Probability: ${item.probability}%`
+                              : "Clinical Guideline Engine"}
                           </span>
                           <span className="tabular-nums">
                             {new Date(item.created_at).toLocaleDateString()}
@@ -1102,8 +1246,16 @@ function DoctorDashboard() {
         ) : (
           <div className="divide-y divide-[#E2E8F0]">
             {filteredRecords.slice(0, 10).map((record) => {
-              const risk = evaluateRecordRisk(record.condition, record.readings);
+              const risk = resolveReadingRisk(record);
               const lowerCond = record.condition.toLowerCase();
+              const isClinicalEngineCondition = [
+                "copd",
+                "asthma",
+                "ckd",
+                "obesity",
+                "thyroid",
+              ].includes(lowerCond);
+              const activeCondAssessment = conditionAssessments[lowerCond];
 
               return (
                 <div key={record.id} className="py-5 first:pt-0 last:pb-0">
@@ -1119,8 +1271,14 @@ function DoctorDashboard() {
                           {new Date(record.recorded_at).toLocaleString()}
                         </span>
                       </p>
+                      {record.risk_summary && (
+                        <p className="mt-1 text-xs text-[#1E293B]">{record.risk_summary}</p>
+                      )}
                     </div>
-                    <StatusBadge status={risk} label={`${risk} Risk`} />
+                    <StatusBadge
+                      status={risk}
+                      label={risk === "Incomplete" ? "Incomplete Data" : `${risk} Risk`}
+                    />
                   </div>
 
                   <div className="mt-3 grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2.5">
@@ -1137,18 +1295,28 @@ function DoctorDashboard() {
                     ))}
                   </div>
 
-                  {/* ML Action Buttons */}
+                  {/* ML & Clinical Decision Engine Action Buttons */}
                   <div className="mt-3 flex flex-wrap items-center gap-2.5">
                     {lowerCond === "heart_disease" && (
-                      <button
-                        type="button"
-                        onClick={() => predictHeartDisease(record)}
-                        disabled={mlLoading}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-60"
-                      >
-                        <Activity className="h-3.5 w-3.5" />
-                        <span>{mlLoading ? "Analyzing..." : "Analyze Heart Disease Risk"}</span>
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => predictHeartDisease(record)}
+                          disabled={mlLoading}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-60"
+                        >
+                          <Activity className="h-3.5 w-3.5" />
+                          <span>{mlLoading ? "Analyzing..." : "Analyze Heart Disease Risk"}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => runTelehealthCardiacTriage(record)}
+                          disabled={mlLoading}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-white px-3.5 py-2 text-xs font-semibold text-[#163B65] hover:bg-[#F8FAFC] disabled:opacity-60"
+                        >
+                          <span>Run Telehealth Cardiac Triage</span>
+                        </button>
+                      </>
                     )}
 
                     {lowerCond === "hypertension" && (
@@ -1178,12 +1346,28 @@ function DoctorDashboard() {
                         </span>
                       </button>
                     )}
+
+                    {isClinicalEngineCondition && (
+                      <button
+                        type="button"
+                        onClick={() => evaluateConditionEngine(record, lowerCond)}
+                        disabled={conditionLoadingKey === record.id}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-60"
+                      >
+                        <Activity className="h-3.5 w-3.5" />
+                        <span>
+                          {conditionLoadingKey === record.id
+                            ? "Evaluating..."
+                            : `Evaluate ${getConditionName(record.condition)} Risk`}
+                        </span>
+                      </button>
+                    )}
                   </div>
 
                   {lowerCond === "heart_disease" &&
                     mlResult &&
                     mlResultRecordId === record.id &&
-                    renderMlBox("Heart Disease ML Assessment", mlResult)}
+                    renderMlBox("Heart Disease Assessment", mlResult)}
 
                   {lowerCond === "hypertension" &&
                     hypertensionMlResult &&
@@ -1194,6 +1378,14 @@ function DoctorDashboard() {
                     diabetesMlResult &&
                     diabetesMlResultRecordId === record.id &&
                     renderMlBox("Diabetes ML Risk Assessment", diabetesMlResult)}
+
+                  {isClinicalEngineCondition &&
+                    activeCondAssessment &&
+                    activeCondAssessment.recordId === record.id &&
+                    renderMlBox(
+                      `${getConditionName(record.condition)} Clinical Assessment`,
+                      activeCondAssessment.result
+                    )}
                 </div>
               );
             })}
@@ -1436,6 +1628,95 @@ function DoctorDashboard() {
                 >
                   {submittingLab ? "Sending..." : "Submit Lab Order"}
                 </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* UCI Cardiology Workup Modal */}
+      {uciModalRecord && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#163B65]/30 p-4">
+          <div className="w-full max-w-2xl max-h-[90vh] overflow-y-auto bg-white rounded-2xl border border-[#E2E8F0] p-6 shadow-xl">
+            <div className="flex items-start justify-between gap-3 pb-3 border-b border-[#E2E8F0]">
+              <div>
+                <h2 className="text-base font-bold text-[#163B65]">
+                  Heart Disease Clinical Workup Inputs ({uciModalRecord.patient_name})
+                </h2>
+                <p className="mt-0.5 text-xs text-[#64748B]">
+                  The UCI Heart Disease ML model requires clinical cardiology stress-test and lab metrics.
+                  Telehealth resting vitals are prefilled where recorded; stress-test fields must be entered explicitly.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setUciModalRecord(null)}
+                className="p-1 text-[#64748B] hover:text-[#1E293B]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={submitUciHeartDiseaseAssessment} className="mt-4 space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                {[
+                  { key: "age", label: "Age (years)", placeholder: "54" },
+                  { key: "sex", label: "Sex (1=Male, 0=Female)", placeholder: "1" },
+                  { key: "cp", label: "Chest Pain Type (1-4)", placeholder: "1..4" },
+                  { key: "trestbps", label: "Resting BP (mmHg)", placeholder: "120" },
+                  { key: "chol", label: "Serum Cholesterol (mg/dL)", placeholder: "200" },
+                  { key: "fbs", label: "Fasting Sugar >120 (0/1)", placeholder: "0" },
+                  { key: "restecg", label: "Resting ECG (0-2)", placeholder: "0" },
+                  { key: "thalach", label: "Stress Max HR (thalach)", placeholder: "155" },
+                  { key: "exang", label: "Exercise Angina (0/1)", placeholder: "0" },
+                  { key: "oldpeak", label: "ST Depression (oldpeak)", placeholder: "0.0" },
+                  { key: "slope", label: "ST Slope (1-3)", placeholder: "1" },
+                  { key: "ca", label: "Major Vessels (ca 0-3)", placeholder: "0" },
+                  { key: "thal", label: "Thal (3=Norm,6=Fix,7=Rev)", placeholder: "3" },
+                ].map((f) => (
+                  <div key={f.key}>
+                    <label className="block text-[11px] font-semibold text-[#1E293B] mb-1">
+                      {f.label}
+                    </label>
+                    <input
+                      type="number"
+                      step="any"
+                      placeholder={f.placeholder}
+                      value={uciForm[f.key] || ""}
+                      onChange={(e) =>
+                        setUciForm((prev) => ({ ...prev, [f.key]: e.target.value }))
+                      }
+                      className="w-full rounded-lg border border-[#E2E8F0] px-3 py-1.5 text-sm font-mono tabular-nums"
+                    />
+                  </div>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-[#E2E8F0]">
+                <button
+                  type="button"
+                  disabled={mlLoading}
+                  onClick={() => runTelehealthCardiacTriage(uciModalRecord)}
+                  className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3.5 py-2 text-xs font-semibold text-[#163B65] hover:bg-[#EFF6FF]"
+                >
+                  Use Resting Vitals Triage Instead
+                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setUciModalRecord(null)}
+                    className="rounded-lg border border-[#E2E8F0] px-4 py-2 text-xs font-medium text-[#1E293B]"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={mlLoading}
+                    className="rounded-lg bg-[#2563EB] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-60"
+                  >
+                    {mlLoading ? "Calculating..." : "Run UCI ML Assessment"}
+                  </button>
+                </div>
               </div>
             </form>
           </div>

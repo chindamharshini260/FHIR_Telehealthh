@@ -5,13 +5,13 @@ import { AppShell } from "../layouts/AppShell";
 import { StatusBadge } from "../components/StatusBadge";
 import { useAuth } from "../context/AuthContext";
 import {
-  evaluateRecordRisk,
   getConditionName,
   getRoleHomeRoute,
   getVitalLabel,
   getVitalUnit,
+  resolveReadingRisk,
 } from "../utils/clinical";
-import { apiFetch } from "../services/api";
+import { apiFetch, parseJsonResponse } from "../services/api";
 
 type HealthReading = {
   id: string;
@@ -19,6 +19,8 @@ type HealthReading = {
   condition: string;
   readings: Record<string, string>;
   recorded_at: string;
+  risk_level?: string | null;
+  risk_summary?: string | null;
 };
 
 type LabReport = {
@@ -63,8 +65,8 @@ function HealthHistory() {
           apiFetch(`/api/health-readings/${encodeURIComponent(user.id)}`),
           apiFetch(`/api/lab-reports?patientId=${encodeURIComponent(user.id)}`),
         ]);
-        if (histRes.ok) setHistory(await histRes.json());
-        if (labsRes.ok) setLabReports(await labsRes.json());
+        if (histRes.ok) setHistory(await parseJsonResponse(histRes));
+        if (labsRes.ok) setLabReports(await parseJsonResponse(labsRes));
       } catch (error) {
         console.error("Error fetching history:", error);
       } finally {
@@ -87,6 +89,35 @@ function HealthHistory() {
         : history.filter((h) => h.condition === filterCondition),
     [history, filterCondition]
   );
+
+  const handleDownloadReport = async (lab: LabReport) => {
+    if (!lab.report_file_data || !lab.report_file_name) return;
+    try {
+      if (lab.report_file_data.startsWith("data:")) {
+        const link = document.createElement("a");
+        link.href = lab.report_file_data;
+        link.download = lab.report_file_name;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        return;
+      }
+
+      const res = await apiFetch(lab.report_file_data);
+      if (!res.ok) return;
+      const blob = await res.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = blobUrl;
+      link.download = lab.report_file_name;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+    } catch (error) {
+      console.error("Report download failed:", error);
+    }
+  };
 
   return (
     <AppShell
@@ -182,7 +213,7 @@ function HealthHistory() {
         ) : (
           <div className="divide-y divide-[#E2E8F0]">
             {filtered.map((item) => {
-              const risk = evaluateRecordRisk(item.condition, item.readings);
+              const risk = resolveReadingRisk(item);
               return (
                 <div key={item.id} className="py-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -193,8 +224,14 @@ function HealthHistory() {
                         {new Date(item.recorded_at).toLocaleString()}
                       </span>
                     </div>
-                    <StatusBadge status={risk} label={`${risk} Risk`} />
+                    <StatusBadge
+                      status={risk}
+                      label={risk === "Incomplete" ? "Incomplete Data" : `${risk} Risk`}
+                    />
                   </div>
+                  {item.risk_summary && (
+                    <p className="mt-1.5 text-xs text-[#64748B]">{item.risk_summary}</p>
+                  )}
 
                   <div className="mt-3 grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-5 gap-3">
                     {Object.entries(item.readings || {}).map(([name, value]) => (
@@ -251,14 +288,14 @@ function HealthHistory() {
                 <div className="flex items-center gap-3 shrink-0">
                   <StatusBadge status={lab.status} />
                   {lab.report_file_data && lab.report_file_name && (
-                    <a
-                      href={lab.report_file_data}
-                      download={lab.report_file_name}
+                    <button
+                      type="button"
+                      onClick={() => handleDownloadReport(lab)}
                       className="inline-flex items-center gap-1 rounded-lg border border-[#E2E8F0] px-3 py-1.5 text-xs font-semibold text-[#2563EB] hover:bg-[#EFF6FF]"
                     >
                       <Download className="h-3.5 w-3.5" />
                       <span>Download</span>
-                    </a>
+                    </button>
                   )}
                 </div>
               </div>

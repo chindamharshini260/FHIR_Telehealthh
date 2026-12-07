@@ -1,25 +1,16 @@
 import type { UserRole } from "../models/types.js";
 
+/**
+ * Resolves a stored database/user role strictly to one of the 3 supported roles.
+ * Never infers privileged roles from email or display name substrings.
+ */
 export function resolveEffectiveRole(
   rawRole: string | undefined,
-  email: string,
-  name?: string
+  _email?: string,
+  _name?: string
 ): UserRole {
   const normalized = (rawRole || "").toLowerCase().trim();
-  const lowerEmail = email.toLowerCase();
-  const lowerName = (name || "").toLowerCase();
-
-  if (lowerEmail.includes("doctor") || lowerName.includes("doctor")) {
-    return "doctor";
-  }
-  if (lowerEmail.includes("admin") || lowerName.includes("admin")) {
-    return "admin";
-  }
-  if (lowerEmail.includes("lab") || normalized === "lab_technician" || normalized === "lab") {
-    return "lab_technician";
-  }
-  if (normalized === "doctor" || normalized === "admin" || normalized === "lab_technician") {
-    return normalized as UserRole;
-  }
+  if (normalized === "doctor") return "doctor";
+  if (normalized === "admin") return "admin";
   return "patient";
 }

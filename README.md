@@ -1,6 +1,6 @@
 # FHIR Telehealth & Remote Vital Monitoring Platform
 
-A FHIR R4-compliant Telehealth & Remote Patient Monitoring platform with multi-role portals (Patient, Doctor, Lab Technician, Admin), PostgreSQL persistence, and disease risk stratification.
+A FHIR R4-compliant Telehealth & Remote Patient Monitoring platform with three roles (Patient, Doctor, Admin), embedded **SQLite** persistence (`better-sqlite3`), persistent medical report storage, and calibrated Python + TypeScript clinical risk stratification across 8 conditions.
 
 ## Project Structure
 
@@ -8,61 +8,79 @@ A FHIR R4-compliant Telehealth & Remote Patient Monitoring platform with multi-r
 FHIR_Telehealth/
 ├── frontend/                  # React + TypeScript + Vite + Tailwind CSS UI
 │   ├── public/                # Static icons and assets
-│   ├── src/
-│   │   ├── assets/            # Images and static media
-│   │   ├── components/        # Reusable UI components (BrandLogo, StatusBadge)
-│   │   ├── context/           # Global contexts (ToastContext)
-│   │   ├── data/              # Clinical reference datasets
-│   │   ├── hooks/             # Reusable React hooks (useAuthUser)
-│   │   ├── layouts/           # Role-aware AppShell layout
-│   │   ├── pages/             # Role pages and clinical dashboards
-│   │   ├── services/          # API client, FHIR R4 builder, risk evaluation
-│   │   ├── utils/             # Clinical labels, units, role routing helpers
-│   │   ├── App.tsx            # Route configuration
-│   │   └── main.tsx           # React entry point
-│   ├── .env                   # VITE_API_URL=http://localhost:5000
-│   ├── index.html
-│   ├── package.json
-│   └── vite.config.ts
-│
-├── backend/                   # Express.js + TypeScript API server
-│   ├── src/
-│   │   ├── config/            # Environment & PostgreSQL connection setup
-│   │   ├── controllers/       # Route handlers per domain
-│   │   ├── middleware/        # RBAC and error handling middleware
-│   │   ├── models/            # TypeScript models & fallback in-memory store
-│   │   ├── routes/            # Express route definitions mounted at /api
-│   │   ├── services/          # ML risk stratification inference logic
-│   │   ├── utils/             # Role resolution utilities
-│   │   ├── app.ts             # Express app factory
-│   │   └── server.ts          # Standalone backend entry point (port 5000)
-│   ├── .env                   # PORT=5000 and DATABASE_URL config
-│   ├── package.json
-│   └── tsconfig.json
-│
-├── ml-services/               # Trained diabetes model weights & Python training scripts
-├── README.md
-└── .gitignore
+│   └── src/
+│       ├── components/        # Reusable UI components (BrandLogo, StatusBadge)
+│       ├── context/           # Auth & Toast contexts
+│       ├── data/              # Clinical reference datasets
+│       ├── hooks/             # Reusable React hooks
+│       ├── layouts/           # Role-aware AppShell layout
+│       ├── pages/             # Role pages and clinical dashboards
+│       ├── services/          # API client, FHIR R4 builder, risk evaluation
+│       └── utils/             # Clinical labels, units, role routing helpers
+├── backend/                   # Express + TypeScript API server (SQLite)
+│   ├── data/                  # Local SQLite DB & uploaded medical reports (gitignored)
+│   └── src/
+│       ├── config/            # Env configuration & SQLite initialization (db.ts)
+│       ├── controllers/       # Route handlers per domain
+│       ├── middleware/        # Auth, RBAC, and error handling
+│       ├── models/            # TypeScript interfaces
+│       ├── routes/            # Express route definitions mounted at /api
+│       ├── scripts/           # Optional PG-to-SQLite data transfer script
+│       ├── services/          # Calibrated ML client + fallback risk engine
+│       └── utils/             # Role helpers & persistent upload storage
+├── ml-services/               # Flask ML microservice & calibrated clinical models
+├── render.yaml                # Render Blueprint (Web + Persistent Disk + Python ML)
+└── server.ts                  # Unified production & dev server entrypoint
 ```
 
-## Running Locally in Two VS Code Terminals
+## Database & Storage Paths
 
-### Terminal 1 — Backend (Express + PostgreSQL)
+| Environment | SQLite Database (`DATABASE_PATH`) | Uploaded Medical Reports (`UPLOADS_DIR`) |
+| --- | --- | --- |
+| Local (Windows / macOS / Linux) | `backend/data/telehealth.db` | `backend/data/uploads` |
+| Render Persistent Disk | `/var/data/telehealth.db` | `/var/data/uploads` |
+
+Directories are created automatically on startup. SQLite runs in WAL mode with foreign keys enabled and a 5-second busy timeout for safe concurrent access.
+
+## Running Locally (Windows / Linux / macOS)
+
+### Prerequisites
+- Node.js 20+
+- Python 3.10+ (`pip install -r ml-services/requirements.txt`)
+
+### Unified Mode (Recommended — Single Terminal)
 
 ```bash
-cd backend
 npm install
-npm start
-```
-
-The backend runs on `http://localhost:5000`. Configure `DATABASE_URL` in `backend/.env` to connect to PostgreSQL / Neon (if omitted, the built-in in-memory store stays active).
-
-### Terminal 2 — Frontend (React + Vite)
-
-```bash
-cd frontend
-npm install
+npm --prefix frontend install
+npm --prefix backend install
 npm run dev
 ```
 
-The frontend runs on `http://localhost:5173` and communicates with the backend via `VITE_API_URL` in `frontend/.env`.
+This starts the unified Express + Vite server on `http://localhost:3000` and spawns the Flask ML microservice on `http://127.0.0.1:5001` automatically.
+
+### Optional: Migrating Existing PostgreSQL Records
+
+If you have an existing PostgreSQL/Neon database and want to copy its rows into the SQLite file:
+
+```bash
+npm install --no-save pg
+SOURCE_DATABASE_URL="postgres://user:pass@host:5432/dbname" npm run migrate:pg-to-sqlite
+```
+
+## Deploying on Render
+
+1. Push the repository to GitHub/GitLab and create a **Blueprint** from `render.yaml`, or configure manually:
+   - **Node Web Service (`fhir-telehealth`)**
+     - Build Command: `npm install && npm --prefix frontend install && npm --prefix backend install && npm run build`
+     - Start Command: `npm run start`
+     - Persistent Disk mounted at `/var/data`
+     - Environment variables:
+       - `NODE_ENV=production`
+       - `DATABASE_PATH=/var/data/telehealth.db`
+       - `UPLOADS_DIR=/var/data/uploads`
+       - `AUTH_SECRET=<random-secret>`
+       - `FLASK_URL=<internal-url-of-python-ml-service>`
+   - **Python Web Service (`fhir-telehealth-ml`)**
+     - Build Command: `pip install -r ml-services/requirements.txt`
+     - Start Command: `python ml-services/app.py`

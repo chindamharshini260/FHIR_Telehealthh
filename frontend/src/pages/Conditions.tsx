@@ -11,7 +11,7 @@ import {
 } from "../components/ConditionDetailsForm";
 import { useAuth } from "../context/AuthContext";
 import { useToast } from "../context/ToastContext";
-import { apiFetch } from "../services/api";
+import { apiFetch, parseJsonResponse } from "../services/api";
 import {
   fetchMyProfile,
   saveOnboardingProfile,
@@ -205,7 +205,7 @@ function Conditions() {
         }),
       });
       if (!res.ok) {
-        const d = await res.json();
+        const d = await parseJsonResponse(res);
         showToast(d.message || "Failed to update hypertension baseline", "error");
         return;
       }
