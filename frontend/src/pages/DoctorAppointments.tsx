@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { ArrowLeft, Calendar, Check, Clock, X } from "lucide-react";
 import { AppShell } from "../layouts/AppShell";
 import { StatusBadge } from "../components/StatusBadge";
+import { useAuth } from "../context/AuthContext";
 import { useToast } from "../context/ToastContext";
 import { getRoleHomeRoute } from "../utils/clinical";
 import { apiFetch } from "../services/api";
@@ -18,31 +19,31 @@ type Appointment = {
 
 function DoctorAppointments() {
   const navigate = useNavigate();
+  const { user, onboardingCompleted, authLoading } = useAuth();
   const { showToast } = useToast();
 
   const [appointments, setAppointments] = useState<Appointment[]>([]);
   const [loading, setLoading] = useState(true);
 
-  const loggedInUser = JSON.parse(localStorage.getItem("loggedInUser") || "null");
-
   useEffect(() => {
-    if (!loggedInUser) {
+    if (authLoading) return;
+    if (!user) {
       navigate("/");
       return;
     }
 
-    const userRole = (loggedInUser.role || "").toLowerCase().trim();
+    const userRole = (user.role || "").toLowerCase().trim();
     if (userRole !== "doctor") {
-      navigate(getRoleHomeRoute(userRole));
+      navigate(getRoleHomeRoute(userRole, onboardingCompleted));
       return;
     }
 
-    fetchAppointments();
-  }, [navigate, loggedInUser?.id]);
+    fetchAppointments(user.id);
+  }, [authLoading, navigate, onboardingCompleted, user]);
 
-  const fetchAppointments = async () => {
+  const fetchAppointments = async (doctorId: string) => {
     try {
-      const res = await apiFetch(`/api/appointments/doctor/${loggedInUser.id}`);
+      const res = await apiFetch(`/api/appointments/doctor/${encodeURIComponent(doctorId)}`);
       if (res.ok) {
         setAppointments(await res.json());
       }
@@ -54,6 +55,7 @@ function DoctorAppointments() {
   };
 
   const updateStatus = async (appointmentId: string, status: string) => {
+    if (!user) return;
     try {
       const response = await apiFetch(`/api/appointments/${appointmentId}/status`, {
         method: "PATCH",
@@ -68,7 +70,7 @@ function DoctorAppointments() {
       }
 
       showToast(`Appointment marked as ${status}.`, "success");
-      await fetchAppointments();
+      await fetchAppointments(user.id);
     } catch (error) {
       console.error(error);
       showToast("Unable to update appointment.", "error");

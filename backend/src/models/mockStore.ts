@@ -5,7 +5,9 @@ import type {
   FHIRObservation,
   HealthReading,
   LabReport,
+  MLPredictionRecord,
   PatientCondition,
+  PatientProfile,
   User,
 } from "./types.js";
 
@@ -68,6 +70,37 @@ export const mockUsers: User[] = [
   },
 ];
 
+export const mockProfiles: PatientProfile[] = [
+  {
+    patient_id: "patient-001",
+    onboarding_completed: true,
+    has_no_diagnosed_conditions: false,
+    demographics: {
+      age: 45,
+      biological_sex: "Female",
+      smoking_history: "never",
+      height_cm: 166,
+      weight_kg: 68,
+    },
+    general_notes: "Managing primary hypertension and monitoring occasional glucose readings.",
+    updated_at: new Date().toISOString(),
+  },
+  {
+    patient_id: "patient-002",
+    onboarding_completed: true,
+    has_no_diagnosed_conditions: false,
+    demographics: {
+      age: 52,
+      biological_sex: "Male",
+      smoking_history: "former",
+      height_cm: 175,
+      weight_kg: 84,
+    },
+    general_notes: "Type 2 diabetes care plan with HbA1c monitoring.",
+    updated_at: new Date().toISOString(),
+  },
+];
+
 export const mockObservations: FHIRObservation[] = [];
 
 export const mockConditions: PatientCondition[] = [
@@ -89,6 +122,15 @@ export const mockConditions: PatientCondition[] = [
       heartRate: 72,
       glucose: 90,
     },
+    source: "doctor_verified",
+    verification_status: "doctor_verified",
+    condition_details: {
+      bp_medication: "No",
+      history_notes: "Primary hypertension diagnosed 2 years ago.",
+    },
+    diagnosed_notes: "Confirmed essential hypertension on home telemetry.",
+    verified_by: "Dr. Test Doctor",
+    verified_at: new Date(Date.now() - 86400000 * 3).toISOString(),
     created_at: new Date().toISOString(),
   },
   {
@@ -96,6 +138,31 @@ export const mockConditions: PatientCondition[] = [
     patient_id: "patient-001",
     condition: "diabetes",
     ml_profile: null,
+    source: "patient_reported",
+    verification_status: "patient_reported",
+    condition_details: {
+      diabetes_type: "Type 2",
+      history_notes: "Self-reported borderline fasting glucose.",
+    },
+    diagnosed_notes: "Self-reported during onboarding",
+    verified_by: null,
+    verified_at: null,
+    created_at: new Date().toISOString(),
+  },
+  {
+    id: "cond-3",
+    patient_id: "patient-002",
+    condition: "diabetes",
+    ml_profile: null,
+    source: "doctor_verified",
+    verification_status: "doctor_verified",
+    condition_details: {
+      diabetes_type: "Type 2",
+      history_notes: "Managed with metformin and dietary changes.",
+    },
+    diagnosed_notes: "Confirmed Type 2 diabetes mellitus.",
+    verified_by: "Dr. Test Doctor",
+    verified_at: new Date(Date.now() - 86400000 * 5).toISOString(),
     created_at: new Date().toISOString(),
   },
 ];
@@ -123,13 +190,6 @@ export const mockReadings: HealthReading[] = [
     recorded_at: new Date(Date.now() - 86400000 * 2).toISOString(),
   },
   {
-    id: "reading-4",
-    patient_id: "patient-001",
-    condition: "COPD",
-    readings: { spo2: "97", respiratoryRate: "17", heartRate: "74" },
-    recorded_at: new Date(Date.now() - 86400000 * 1).toISOString(),
-  },
-  {
     id: "reading-5",
     patient_id: "patient-001",
     condition: "hypertension",
@@ -142,6 +202,21 @@ export const mockReadings: HealthReading[] = [
     condition: "diabetes",
     readings: { glucose: "184", hba1c: "7.6", weight: "84", height: "175", smoking_history: "former" },
     recorded_at: new Date(Date.now() - 3600000 * 5).toISOString(),
+  },
+];
+
+export const mockPredictions: MLPredictionRecord[] = [
+  {
+    id: "ml-pred-seed-1",
+    patient_id: "patient-001",
+    condition: "hypertension",
+    model_name: "Hypertension Risk Classifier",
+    inputs: { sysBP: 136, diaBP: 88, heartRate: 75, age: 45, BMI: 24.5 },
+    prediction: 0,
+    probability: 38.4,
+    risk: "Low",
+    message: "Blood pressure profile is within low predicted escalation threshold.",
+    created_at: new Date(Date.now() - 3600000 * 12).toISOString(),
   },
 ];
 

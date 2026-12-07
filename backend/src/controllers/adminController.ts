@@ -1,7 +1,8 @@
 import bcrypt from "bcryptjs";
 import type { Request, Response } from "express";
-import { pool, useMockDb } from "../config/db.js";
-import { mockAppointments, mockLabReports, mockUsers } from "../models/mockStore.js";
+import { normalizePatientIdForQuery, pool, useMockDb } from "../config/db.js";
+import type { AuthenticatedRequest } from "../middleware/auth.js";
+import { mockAppointments, mockLabReports, mockProfiles, mockUsers } from "../models/mockStore.js";
 import type { NotificationItem, User } from "../models/types.js";
 
 export function getHealth(_req: Request, res: Response) {
@@ -31,7 +32,7 @@ export async function testDb(_req: Request, res: Response) {
   });
 }
 
-export async function getAdminUsers(_req: Request, res: Response) {
+export async function getAdminUsers(_req: AuthenticatedRequest, res: Response) {
   try {
     if (!useMockDb && pool) {
       try {
@@ -58,7 +59,7 @@ export async function getAdminUsers(_req: Request, res: Response) {
   }
 }
 
-export async function createAdminUser(req: Request, res: Response) {
+export async function createAdminUser(req: AuthenticatedRequest, res: Response) {
   try {
     const { name, email, password, role } = req.body;
     if (!name || !email || !role) {
@@ -83,7 +84,15 @@ export async function createAdminUser(req: Request, res: Response) {
            RETURNING id, name, email, role, created_at`,
           [name, email, passwordHash, role]
         );
-        return res.status(201).json(result.rows[0]);
+        const created = result.rows[0];
+        if (role === "patient") {
+          await pool.query(
+            `INSERT INTO patient_profiles (patient_id, onboarding_completed, has_no_diagnosed_conditions)
+             VALUES ($1, FALSE, FALSE) ON CONFLICT (patient_id) DO NOTHING`,
+            [String(created.id)]
+          );
+        }
+        return res.status(201).json(created);
       } catch (err) {
         console.warn("PG admin add user fallback:", err);
       }
@@ -101,6 +110,16 @@ export async function createAdminUser(req: Request, res: Response) {
       created_at: new Date().toISOString(),
     };
     mockUsers.push(newUser);
+    if (role === "patient") {
+      mockProfiles.push({
+        patient_id: newUser.id,
+        onboarding_completed: false,
+        has_no_diagnosed_conditions: false,
+        demographics: {},
+        general_notes: null,
+        updated_at: new Date().toISOString(),
+      });
+    }
     return res.status(201).json({
       id: newUser.id,
       name: newUser.name,
@@ -114,18 +133,20 @@ export async function createAdminUser(req: Request, res: Response) {
   }
 }
 
-export async function getNotifications(req: Request, res: Response) {
+export async function getNotifications(req: AuthenticatedRequest, res: Response) {
   try {
-    const userId = String(req.query.userId || "");
-    const role = String(req.query.role || "patient").toLowerCase();
+    const authUser = req.authUser!;
+    const userId = authUser.id;
+    const role = authUser.role;
     const notifications: NotificationItem[] = [];
 
     if (!useMockDb && pool) {
       try {
+        const normalizedId = normalizePatientIdForQuery(userId);
         if (role === "patient") {
           const aptRes = await pool.query(
-            "SELECT id, status, reason, appointment_date FROM appointments WHERE patient_id::text = $1 ORDER BY appointment_date DESC LIMIT 3",
-            [userId]
+            "SELECT id, status, reason, appointment_date FROM appointments WHERE patient_id::text = $1 OR patient_id::text = $2 ORDER BY appointment_date DESC LIMIT 3",
+            [userId, normalizedId]
           );
           aptRes.rows.forEach((a: any) => {
             notifications.push({
@@ -138,8 +159,8 @@ export async function getNotifications(req: Request, res: Response) {
             });
           });
           const labRes = await pool.query(
-            "SELECT id, test_name, result_summary, completed_at FROM lab_reports WHERE patient_id::text = $1 AND status = 'completed' ORDER BY completed_at DESC LIMIT 2",
-            [userId]
+            "SELECT id, test_name, result_summary, completed_at FROM lab_reports WHERE (patient_id::text = $1 OR patient_id::text = $2) AND status = 'completed' ORDER BY completed_at DESC LIMIT 2",
+            [userId, normalizedId]
           );
           labRes.rows.forEach((l: any) => {
             notifications.push({

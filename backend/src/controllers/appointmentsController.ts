@@ -1,12 +1,19 @@
-import type { Request, Response } from "express";
-import { pool, useMockDb } from "../config/db.js";
+import type { Response } from "express";
+import { normalizePatientIdForQuery, pool, useMockDb } from "../config/db.js";
+import type { AuthenticatedRequest } from "../middleware/auth.js";
 import { mockAppointments, mockUsers } from "../models/mockStore.js";
 import type { Appointment } from "../models/types.js";
 
-export async function createAppointment(req: Request, res: Response) {
+export async function createAppointment(req: AuthenticatedRequest, res: Response) {
   try {
-    const { patientId, doctorId, appointmentDate, reason } = req.body;
-    if (!patientId || !doctorId || !appointmentDate) {
+    const requester = req.authUser!;
+    const targetPatientId =
+      requester.role === "patient"
+        ? requester.id
+        : String(req.body.patientId || requester.id);
+    const { doctorId, appointmentDate, reason } = req.body;
+
+    if (!targetPatientId || !doctorId || !appointmentDate) {
       return res.status(400).json({
         message: "Patient, doctor and appointment date are required",
       });
@@ -14,10 +21,12 @@ export async function createAppointment(req: Request, res: Response) {
 
     if (!useMockDb && pool) {
       try {
+        const pgPatient = normalizePatientIdForQuery(targetPatientId);
+        const pgDoctor = normalizePatientIdForQuery(String(doctorId));
         const result = await pool.query(
           `INSERT INTO appointments (patient_id, doctor_id, appointment_date, reason)
-           VALUES ($1, $2, $3, $4) RETURNING *`,
-          [patientId, doctorId, appointmentDate, reason || null]
+           VALUES ($1::uuid, $2::uuid, $3, $4) RETURNING *`,
+          [pgPatient, pgDoctor, appointmentDate, reason || null]
         );
         return res.status(201).json({
           message: "Appointment requested successfully",
@@ -30,8 +39,8 @@ export async function createAppointment(req: Request, res: Response) {
 
     const newApt: Appointment = {
       id: `apt-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-      patient_id: patientId,
-      doctor_id: doctorId,
+      patient_id: targetPatientId,
+      doctor_id: String(doctorId),
       appointment_date: appointmentDate,
       reason: reason || null,
       status: "pending",
@@ -49,20 +58,21 @@ export async function createAppointment(req: Request, res: Response) {
   }
 }
 
-export async function getPatientAppointments(req: Request, res: Response) {
+export async function getPatientAppointments(req: AuthenticatedRequest, res: Response) {
   try {
     const { patientId } = req.params;
 
     if (!useMockDb && pool) {
       try {
+        const normalized = normalizePatientIdForQuery(patientId);
         const result = await pool.query(
           `SELECT a.id, a.appointment_date, a.reason, a.status, a.created_at,
                   u.name AS doctor_name, u.email AS doctor_email
            FROM appointments a
            JOIN users u ON a.doctor_id = u.id
-           WHERE a.patient_id = $1
+           WHERE a.patient_id::text = $1 OR a.patient_id::text = $2
            ORDER BY a.appointment_date DESC`,
-          [patientId]
+          [patientId, normalized]
         );
         return res.json(result.rows);
       } catch (err) {
@@ -92,20 +102,21 @@ export async function getPatientAppointments(req: Request, res: Response) {
   }
 }
 
-export async function getDoctorAppointments(req: Request, res: Response) {
+export async function getDoctorAppointments(req: AuthenticatedRequest, res: Response) {
   try {
     const { doctorId } = req.params;
 
     if (!useMockDb && pool) {
       try {
+        const normalized = normalizePatientIdForQuery(doctorId);
         const result = await pool.query(
           `SELECT a.id, a.appointment_date, a.reason, a.status, a.created_at,
                   u.name AS patient_name, u.email AS patient_email
            FROM appointments a
            JOIN users u ON a.patient_id = u.id
-           WHERE a.doctor_id = $1
+           WHERE a.doctor_id::text = $1 OR a.doctor_id::text = $2
            ORDER BY a.appointment_date DESC`,
-          [doctorId]
+          [doctorId, normalized]
         );
         return res.json(result.rows);
       } catch (err) {
@@ -135,7 +146,7 @@ export async function getDoctorAppointments(req: Request, res: Response) {
   }
 }
 
-export async function updateAppointmentStatus(req: Request, res: Response) {
+export async function updateAppointmentStatus(req: AuthenticatedRequest, res: Response) {
   try {
     const { appointmentId } = req.params;
     const { status } = req.body;
@@ -148,7 +159,7 @@ export async function updateAppointmentStatus(req: Request, res: Response) {
     if (!useMockDb && pool) {
       try {
         const result = await pool.query(
-          `UPDATE appointments SET status = $1 WHERE id = $2 RETURNING *`,
+          `UPDATE appointments SET status = $1 WHERE id::text = $2 RETURNING *`,
           [status, appointmentId]
         );
         if (result.rows.length === 0) {

@@ -1,28 +1,16 @@
-import { useEffect, useState } from "react";
+import { useEffect } from "react";
 import { useNavigate } from "react-router-dom";
+import { useAuth, type AuthUser } from "../context/AuthContext";
 import { getRoleHomeRoute } from "../utils/clinical";
 
-export interface AuthUser {
-  id: string;
-  name: string;
-  email: string;
-  role: "patient" | "doctor" | "admin" | "lab_technician" | string;
-}
-
-export function getStoredUser(): AuthUser | null {
-  try {
-    const raw = localStorage.getItem("loggedInUser");
-    return raw ? (JSON.parse(raw) as AuthUser) : null;
-  } catch {
-    return null;
-  }
-}
+export type { AuthUser };
 
 export function useAuthUser(allowedRoles?: string[]): AuthUser | null {
   const navigate = useNavigate();
-  const [user] = useState<AuthUser | null>(() => getStoredUser());
+  const { user, onboardingCompleted, authLoading } = useAuth();
 
   useEffect(() => {
+    if (authLoading) return;
     if (!user) {
       navigate("/login");
       return;
@@ -30,10 +18,10 @@ export function useAuthUser(allowedRoles?: string[]): AuthUser | null {
     if (allowedRoles && allowedRoles.length > 0) {
       const normalized = (user.role || "").toLowerCase().trim();
       if (!allowedRoles.includes(normalized)) {
-        navigate(getRoleHomeRoute(user.role));
+        navigate(getRoleHomeRoute(user.role, onboardingCompleted));
       }
     }
-  }, [user, navigate, allowedRoles]);
+  }, [authLoading, user, onboardingCompleted, navigate, allowedRoles]);
 
   return user;
 }

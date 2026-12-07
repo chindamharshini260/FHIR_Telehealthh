@@ -4,6 +4,7 @@ import { useNavigate } from "react-router-dom";
 import { Plus, ShieldCheck, X } from "lucide-react";
 import { AppShell } from "../layouts/AppShell";
 import { StatusBadge } from "../components/StatusBadge";
+import { useAuth } from "../context/AuthContext";
 import { useToast } from "../context/ToastContext";
 import { getRoleHomeRoute } from "../utils/clinical";
 import { apiFetch } from "../services/api";
@@ -18,6 +19,7 @@ type UserSummary = {
 
 function AdminDashboard() {
   const navigate = useNavigate();
+  const { user, onboardingCompleted, authLoading } = useAuth();
   const { showToast } = useToast();
 
   const [users, setUsers] = useState<UserSummary[]>([]);
@@ -31,22 +33,21 @@ function AdminDashboard() {
   const [password, setPassword] = useState("password");
   const [creating, setCreating] = useState(false);
 
-  const loggedInUser = JSON.parse(localStorage.getItem("loggedInUser") || "null");
-
   useEffect(() => {
-    if (!loggedInUser) {
+    if (authLoading) return;
+    if (!user) {
       navigate("/");
       return;
     }
 
-    const userRole = (loggedInUser.role || "").toLowerCase().trim();
+    const userRole = (user.role || "").toLowerCase().trim();
     if (userRole !== "admin") {
-      navigate(getRoleHomeRoute(userRole));
+      navigate(getRoleHomeRoute(userRole, onboardingCompleted));
       return;
     }
 
     fetchUsers();
-  }, [navigate, loggedInUser?.id]);
+  }, [authLoading, navigate, onboardingCompleted, user]);
 
   const fetchUsers = async () => {
     try {

@@ -2,12 +2,16 @@ import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   Activity,
+  AlertCircle,
   ArrowRight,
   Calendar,
+  CheckCircle2,
   Droplet,
   FileText,
   HeartPulse,
   Plus,
+  Settings2,
+  ShieldCheck,
   Stethoscope,
   Wind,
 } from "lucide-react";
@@ -22,7 +26,26 @@ import {
 } from "recharts";
 import { AppShell } from "../layouts/AppShell";
 import { StatusBadge } from "../components/StatusBadge";
+import { useAuth } from "../context/AuthContext";
+import { useToast } from "../context/ToastContext";
+import { apiFetch } from "../services/api";
 import {
+  fetchMlHistory,
+  runMlAssessment,
+  type MLPredictionHistoryItem,
+} from "../services/mlService";
+import {
+  fetchMyProfile,
+  type PatientConditionRecord,
+  type PatientProfile,
+} from "../services/profileService";
+import {
+  fetchPatientReadings,
+  type HealthReadingRecord,
+} from "../services/readingsService";
+import {
+  checkDiabetesMlReadiness,
+  checkHypertensionMlReadiness,
   evaluateRecordRisk,
   getConditionName,
   getPatientFriendlyRecommendations,
@@ -30,15 +53,6 @@ import {
   getVitalLabel,
   getVitalUnit,
 } from "../utils/clinical";
-import { apiFetch } from "../services/api";
-
-type HealthReading = {
-  id: string;
-  patient_id: string;
-  condition: string;
-  readings: Record<string, string>;
-  recorded_at: string;
-};
 
 type Appointment = {
   id: string;
@@ -67,37 +81,53 @@ type LabReport = {
 
 function Dashboard() {
   const navigate = useNavigate();
+  const { user, onboardingCompleted, authLoading } = useAuth();
+  const { showToast } = useToast();
 
-  const [readings, setReadings] = useState<HealthReading[]>([]);
+  const [profile, setProfile] = useState<PatientProfile | null>(null);
+  const [conditions, setConditions] = useState<PatientConditionRecord[]>([]);
+  const [readings, setReadings] = useState<HealthReadingRecord[]>([]);
+  const [mlHistory, setMlHistory] = useState<MLPredictionHistoryItem[]>([]);
   const [appointments, setAppointments] = useState<Appointment[]>([]);
   const [notes, setNotes] = useState<ClinicalNote[]>([]);
   const [labReports, setLabReports] = useState<LabReport[]>([]);
   const [loading, setLoading] = useState(true);
-
-  const loggedInUser = JSON.parse(localStorage.getItem("loggedInUser") || "null");
+  const [runningModel, setRunningModel] = useState<string>("");
 
   useEffect(() => {
-    if (!loggedInUser) {
+    if (authLoading) return;
+    if (!user) {
       navigate("/");
       return;
     }
 
-    const userRole = (loggedInUser.role || "").toLowerCase().trim();
+    const userRole = (user.role || "").toLowerCase().trim();
     if (userRole !== "patient") {
       navigate(getRoleHomeRoute(userRole));
       return;
     }
 
+    if (!onboardingCompleted) {
+      navigate("/onboarding");
+      return;
+    }
+
     const loadPatientOverview = async () => {
       try {
-        const [readingsRes, aptsRes, notesRes, labsRes] = await Promise.all([
-          apiFetch(`/api/health-readings/${loggedInUser.id}`),
-          apiFetch(`/api/appointments/patient/${loggedInUser.id}`),
-          apiFetch(`/api/clinical-notes?patientId=${encodeURIComponent(loggedInUser.id)}`),
-          apiFetch(`/api/lab-reports?patientId=${encodeURIComponent(loggedInUser.id)}`),
-        ]);
+        const [profileBundle, readingsList, historyList, aptsRes, notesRes, labsRes] =
+          await Promise.all([
+            fetchMyProfile(),
+            fetchPatientReadings(user.id),
+            fetchMlHistory(user.id),
+            apiFetch(`/api/appointments/patient/${encodeURIComponent(user.id)}`),
+            apiFetch(`/api/clinical-notes?patientId=${encodeURIComponent(user.id)}`),
+            apiFetch(`/api/lab-reports?patientId=${encodeURIComponent(user.id)}`),
+          ]);
 
-        if (readingsRes.ok) setReadings(await readingsRes.json());
+        setProfile(profileBundle.profile);
+        setConditions(profileBundle.conditions || []);
+        setReadings(readingsList);
+        setMlHistory(historyList);
         if (aptsRes.ok) setAppointments(await aptsRes.json());
         if (notesRes.ok) setNotes(await notesRes.json());
         if (labsRes.ok) setLabReports(await labsRes.json());
@@ -109,41 +139,222 @@ function Dashboard() {
     };
 
     loadPatientOverview();
-  }, [navigate, loggedInUser?.id]);
+  }, [authLoading, user, onboardingCompleted, navigate]);
 
-  // Latest vitals extracted across all recorded entries
+  const lowerConditions = useMemo(
+    () => conditions.map((c) => c.condition.toLowerCase()),
+    [conditions]
+  );
+
+  const isGeneralWellness =
+    Boolean(profile?.has_no_diagnosed_conditions) && conditions.length === 0;
+
+  // Extract latest actual readings across saved records (no synthetic data)
   const latestVitals = useMemo(() => {
-    const findLatest = (predicate: (r: HealthReading) => boolean) =>
+    const findLatest = (predicate: (r: HealthReadingRecord) => boolean) =>
       readings.find(predicate);
 
     const bpRec = findLatest((r) => Boolean(r.readings?.systolic && r.readings?.diastolic));
     const glucoseRec = findLatest((r) => Boolean(r.readings?.glucose));
+    const hba1cRec = findLatest((r) => Boolean(r.readings?.hba1c));
     const hrRec = findLatest((r) => Boolean(r.readings?.heartRate));
     const spo2Rec = findLatest((r) => Boolean(r.readings?.spo2));
+    const bmiRec = findLatest((r) => Boolean(r.readings?.bmi));
+    const peakRec = findLatest((r) => Boolean(r.readings?.peakFlow));
+    const crRec = findLatest((r) => Boolean(r.readings?.creatinine || r.readings?.egfr));
+    const tshRec = findLatest((r) => Boolean(r.readings?.tsh));
 
     return {
       bp: bpRec ? `${bpRec.readings.systolic}/${bpRec.readings.diastolic}` : "--",
       bpDate: bpRec?.recorded_at,
-      glucose: glucoseRec ? glucoseRec.readings.glucose : "--",
+      glucose: glucoseRec ? String(glucoseRec.readings.glucose) : "--",
       glucoseDate: glucoseRec?.recorded_at,
-      hr: hrRec ? hrRec.readings.heartRate : "--",
+      hba1c: hba1cRec ? String(hba1cRec.readings.hba1c) : "--",
+      hba1cDate: hba1cRec?.recorded_at,
+      hr: hrRec ? String(hrRec.readings.heartRate) : "--",
       hrDate: hrRec?.recorded_at,
-      spo2: spo2Rec ? spo2Rec.readings.spo2 : "--",
+      spo2: spo2Rec ? String(spo2Rec.readings.spo2) : "--",
       spo2Date: spo2Rec?.recorded_at,
+      bmi: bmiRec
+        ? String(bmiRec.readings.bmi)
+        : profile?.demographics?.weight_kg && profile?.demographics?.height_cm
+        ? (
+            profile.demographics.weight_kg /
+            Math.pow(profile.demographics.height_cm / 100, 2)
+          ).toFixed(1)
+        : "--",
+      bmiDate: bmiRec?.recorded_at,
+      peakFlow: peakRec ? String(peakRec.readings.peakFlow) : "--",
+      peakDate: peakRec?.recorded_at,
+      egfr: crRec ? String(crRec.readings.egfr || crRec.readings.creatinine) : "--",
+      egfrDate: crRec?.recorded_at,
+      tsh: tshRec ? String(tshRec.readings.tsh) : "--",
+      tshDate: tshRec?.recorded_at,
     };
-  }, [readings]);
+  }, [readings, profile]);
+
+  // Dynamically pick up to 4 personalized vital cards matching the patient's conditions
+  const vitalCards = useMemo(() => {
+    const cards: Array<{
+      key: string;
+      label: string;
+      value: string;
+      unit: string;
+      date?: string;
+      emptyText: string;
+      icon: "heart" | "droplet" | "activity" | "wind";
+    }> = [];
+    const pushUnique = (card: (typeof cards)[number]) => {
+      if (!cards.some((c) => c.key === card.key) && cards.length < 4) {
+        cards.push(card);
+      }
+    };
+
+    if (lowerConditions.includes("hypertension") || lowerConditions.includes("heart_disease")) {
+      pushUnique({
+        key: "bp",
+        label: "Blood Pressure",
+        value: latestVitals.bp,
+        unit: "mmHg",
+        date: latestVitals.bpDate,
+        emptyText: "No BP logged yet",
+        icon: "heart",
+      });
+    }
+    if (lowerConditions.includes("diabetes")) {
+      pushUnique({
+        key: "glucose",
+        label: "Blood Glucose",
+        value: latestVitals.glucose,
+        unit: "mg/dL",
+        date: latestVitals.glucoseDate,
+        emptyText: "No glucose logged yet",
+        icon: "droplet",
+      });
+      pushUnique({
+        key: "hba1c",
+        label: "HbA1c",
+        value: latestVitals.hba1c,
+        unit: "%",
+        date: latestVitals.hba1cDate,
+        emptyText: "No HbA1c logged yet",
+        icon: "droplet",
+      });
+    }
+    if (lowerConditions.includes("copd") || lowerConditions.includes("asthma")) {
+      pushUnique({
+        key: "spo2",
+        label: "Blood Oxygen (SpO2)",
+        value: latestVitals.spo2,
+        unit: "%",
+        date: latestVitals.spo2Date,
+        emptyText: "No SpO2 logged yet",
+        icon: "wind",
+      });
+    }
+    if (lowerConditions.includes("asthma")) {
+      pushUnique({
+        key: "peakFlow",
+        label: "Peak Expiratory Flow",
+        value: latestVitals.peakFlow,
+        unit: "L/min",
+        date: latestVitals.peakDate,
+        emptyText: "No peak flow logged yet",
+        icon: "wind",
+      });
+    }
+    if (lowerConditions.includes("ckd")) {
+      pushUnique({
+        key: "egfr",
+        label: "Kidney eGFR / Cr",
+        value: latestVitals.egfr,
+        unit: "mL/min",
+        date: latestVitals.egfrDate,
+        emptyText: "No renal labs yet",
+        icon: "activity",
+      });
+    }
+    if (lowerConditions.includes("thyroid")) {
+      pushUnique({
+        key: "tsh",
+        label: "Thyroid TSH",
+        value: latestVitals.tsh,
+        unit: "mIU/L",
+        date: latestVitals.tshDate,
+        emptyText: "No TSH logged yet",
+        icon: "activity",
+      });
+    }
+    if (lowerConditions.includes("obesity")) {
+      pushUnique({
+        key: "bmi",
+        label: "Body Mass Index",
+        value: latestVitals.bmi,
+        unit: "kg/m2",
+        date: latestVitals.bmiDate,
+        emptyText: "No weight/height yet",
+        icon: "activity",
+      });
+    }
+
+    // Fill remaining slots up to 4 with core general vitals
+    pushUnique({
+      key: "bp",
+      label: "Blood Pressure",
+      value: latestVitals.bp,
+      unit: "mmHg",
+      date: latestVitals.bpDate,
+      emptyText: "No BP logged yet",
+      icon: "heart",
+    });
+    pushUnique({
+      key: "hr",
+      label: "Heart Rate",
+      value: latestVitals.hr,
+      unit: "BPM",
+      date: latestVitals.hrDate,
+      emptyText: "No heart rate logged yet",
+      icon: "activity",
+    });
+    pushUnique({
+      key: "spo2",
+      label: "Blood Oxygen (SpO2)",
+      value: latestVitals.spo2,
+      unit: "%",
+      date: latestVitals.spo2Date,
+      emptyText: "No oxygen reading yet",
+      icon: "wind",
+    });
+    pushUnique({
+      key: "bmi",
+      label: "Body Mass Index",
+      value: latestVitals.bmi,
+      unit: "kg/m2",
+      date: latestVitals.bmiDate,
+      emptyText: "Add height & weight",
+      icon: "droplet",
+    });
+
+    return cards;
+  }, [lowerConditions, latestVitals]);
 
   const latest = readings[0];
   const risk = latest ? evaluateRecordRisk(latest.condition, latest.readings) : "Monitoring";
   const recommendations = getPatientFriendlyRecommendations(
-    risk === "Monitoring" ? "Low" : risk,
-    latest?.condition
+    risk,
+    latest?.condition || conditions[0]?.condition
   );
 
-  // Chart series: chronological BP Systolic/Diastolic or Glucose
+  // Condition-adapted trend chart series
   const trendData = useMemo(() => {
-    const bpSeries = readings
-      .filter((r) => r.readings?.systolic || r.readings?.glucose)
+    return readings
+      .filter(
+        (r) =>
+          r.readings?.systolic ||
+          r.readings?.glucose ||
+          r.readings?.spo2 ||
+          r.readings?.heartRate
+      )
       .slice(0, 10)
       .reverse()
       .map((r) => ({
@@ -154,24 +365,90 @@ function Dashboard() {
         systolic: r.readings?.systolic ? Number(r.readings.systolic) : null,
         diastolic: r.readings?.diastolic ? Number(r.readings.diastolic) : null,
         glucose: r.readings?.glucose ? Number(r.readings.glucose) : null,
+        spo2: r.readings?.spo2 ? Number(r.readings.spo2) : null,
       }));
-    return bpSeries;
   }, [readings]);
 
-  const firstName = loggedInUser?.name?.split(" ")[0] || "Patient";
+  // ML Readiness checks (only for saved ML-supported conditions)
+  const diabetesCheck = useMemo(() => {
+    if (!user || !lowerConditions.includes("diabetes")) return null;
+    return checkDiabetesMlReadiness(
+      user.id,
+      profile?.demographics,
+      readings,
+      conditions.map((c) => c.condition)
+    );
+  }, [user, lowerConditions, profile, readings, conditions]);
+
+  const hypertensionCheck = useMemo(() => {
+    if (!user || !lowerConditions.includes("hypertension")) return null;
+    const hCond = conditions.find((c) => c.condition.toLowerCase() === "hypertension");
+    return checkHypertensionMlReadiness(
+      user.id,
+      profile?.demographics,
+      readings,
+      hCond?.ml_profile,
+      conditions.map((c) => c.condition)
+    );
+  }, [user, lowerConditions, profile, readings, conditions]);
+
+  const handleRunMl = async (
+    modelKey: "diabetes" | "hypertension",
+    endpoint: "/api/ml/diabetes" | "/api/ml/hypertension",
+    payload: Record<string, any>
+  ) => {
+    setRunningModel(modelKey);
+    try {
+      const res = await runMlAssessment(endpoint, payload);
+      if (res.savedRecord) {
+        setMlHistory((prev) => [res.savedRecord!, ...prev]);
+      } else if (user) {
+        const refreshed = await fetchMlHistory(user.id);
+        setMlHistory(refreshed);
+      }
+      showToast(
+        `${getConditionName(modelKey)} risk assessment completed (${res.prediction.risk} Risk).`,
+        "success"
+      );
+    } catch (err: any) {
+      showToast(err?.message || "Unable to complete risk assessment.", "error");
+    } finally {
+      setRunningModel("");
+    }
+  };
+
+  const firstName = user?.name?.split(" ")[0] || "Patient";
+
+  const renderCardIcon = (icon: "heart" | "droplet" | "activity" | "wind") => {
+    switch (icon) {
+      case "heart":
+        return <HeartPulse className="h-4 w-4 text-[#2563EB]" />;
+      case "droplet":
+        return <Droplet className="h-4 w-4 text-[#0D9488]" />;
+      case "wind":
+        return <Wind className="h-4 w-4 text-[#0D9488]" />;
+      default:
+        return <Activity className="h-4 w-4 text-[#2563EB]" />;
+    }
+  };
 
   return (
     <AppShell
       title={`Welcome back, ${firstName}`}
-      subtitle="Your daily health vitals, risk status, care recommendations, and upcoming visits."
+      subtitle={
+        isGeneralWellness
+          ? "General preventive wellness monitoring, vitals history, and upcoming visits."
+          : "Personalized vitals, condition tracking, risk support, and care team updates."
+      }
       action={
         <div className="flex items-center gap-2.5">
           <button
             type="button"
-            onClick={() => navigate("/appointments")}
-            className="rounded-lg border border-[#E2E8F0] bg-white px-4 py-2 text-sm font-medium text-[#1E293B] hover:bg-[#F8FAFC] transition-colors whitespace-nowrap shrink-0"
+            onClick={() => navigate("/conditions")}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-white px-3.5 py-2 text-sm font-medium text-[#1E293B] hover:bg-[#F8FAFC] transition-colors whitespace-nowrap shrink-0"
           >
-            Book Appointment
+            <Settings2 className="h-4 w-4 text-[#64748B]" />
+            <span>Edit Health Profile</span>
           </button>
           <button
             type="button"
@@ -179,95 +456,113 @@ function Dashboard() {
             className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-4 py-2 text-sm font-semibold text-white hover:bg-[#1D4ED8] transition-colors whitespace-nowrap shrink-0"
           >
             <Plus className="h-4 w-4" />
-            <span>Log Today&apos;s Vitals</span>
+            <span>Log Vitals</span>
           </button>
         </div>
       }
     >
-      {/* 4 Core Vital Metric Cards */}
+      {/* Active Personalized Care Profile Banner */}
+      <section className="mb-6 bg-white rounded-xl border border-[#E2E8F0] p-5">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div>
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="h-4 w-4 text-[#0D9488]" />
+              <h2 className="text-sm font-bold text-[#163B65]">
+                {isGeneralWellness
+                  ? "General Health & Preventive Monitoring"
+                  : "Your Personalized Care Profile"}
+              </h2>
+            </div>
+            <p className="mt-1 text-xs text-[#64748B]">
+              {isGeneralWellness
+                ? "You selected no diagnosed conditions. Your dashboard focuses on general wellness vitals without disease-specific risk scoring."
+                : "Dashboard sections below are tailored to your saved conditions. Patient-reported conditions can be verified by your physician."}
+            </p>
+          </div>
+
+          {!isGeneralWellness && conditions.length > 0 && (
+            <div className="flex flex-wrap gap-2">
+              {conditions.map((c) => {
+                const isVerified = c.verification_status === "doctor_verified";
+                return (
+                  <div
+                    key={c.id}
+                    className={`inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs ${
+                      isVerified
+                        ? "border-[#BBF7D0] bg-[#F0FDF4] text-[#166534]"
+                        : "border-[#BFDBFE] bg-[#EFF6FF] text-[#163B65]"
+                    }`}
+                  >
+                    <span className="font-semibold">
+                      {getConditionName(c.condition, c.condition_details)}
+                    </span>
+                    <span className="text-[11px] opacity-80">
+                      {isVerified ? "Doctor-Verified" : "Patient-Reported"}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* Personalized Vital Metric Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
-        <div className="bg-white rounded-xl border border-[#E2E8F0] p-5">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-[#64748B]">Blood Pressure</span>
-            <HeartPulse className="h-4 w-4 text-[#2563EB]" />
+        {vitalCards.map((card) => (
+          <div key={card.key} className="bg-white rounded-xl border border-[#E2E8F0] p-5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-medium text-[#64748B]">{card.label}</span>
+              {renderCardIcon(card.icon)}
+            </div>
+            <div className="mt-2.5 flex items-baseline gap-1.5">
+              <span className="text-2xl font-bold text-[#163B65] font-mono tabular-nums">
+                {card.value}
+              </span>
+              <span className="text-xs text-[#64748B]">{card.unit}</span>
+            </div>
+            <p className="mt-2 text-xs text-[#64748B]">
+              {card.date
+                ? `Updated ${new Date(card.date).toLocaleDateString()}`
+                : card.emptyText}
+            </p>
           </div>
-          <div className="mt-2.5 flex items-baseline gap-1.5">
-            <span className="text-2xl font-bold text-[#163B65] font-mono tabular-nums">
-              {latestVitals.bp}
-            </span>
-            <span className="text-xs text-[#64748B]">mmHg</span>
-          </div>
-          <p className="mt-2 text-xs text-[#64748B]">
-            {latestVitals.bpDate
-              ? `Updated ${new Date(latestVitals.bpDate).toLocaleDateString()}`
-              : "No BP logged yet"}
-          </p>
-        </div>
-
-        <div className="bg-white rounded-xl border border-[#E2E8F0] p-5">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-[#64748B]">Blood Glucose</span>
-            <Droplet className="h-4 w-4 text-[#0D9488]" />
-          </div>
-          <div className="mt-2.5 flex items-baseline gap-1.5">
-            <span className="text-2xl font-bold text-[#163B65] font-mono tabular-nums">
-              {latestVitals.glucose}
-            </span>
-            <span className="text-xs text-[#64748B]">mg/dL</span>
-          </div>
-          <p className="mt-2 text-xs text-[#64748B]">
-            {latestVitals.glucoseDate
-              ? `Updated ${new Date(latestVitals.glucoseDate).toLocaleDateString()}`
-              : "No glucose logged yet"}
-          </p>
-        </div>
-
-        <div className="bg-white rounded-xl border border-[#E2E8F0] p-5">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-[#64748B]">Heart Rate</span>
-            <Activity className="h-4 w-4 text-[#2563EB]" />
-          </div>
-          <div className="mt-2.5 flex items-baseline gap-1.5">
-            <span className="text-2xl font-bold text-[#163B65] font-mono tabular-nums">
-              {latestVitals.hr}
-            </span>
-            <span className="text-xs text-[#64748B]">BPM</span>
-          </div>
-          <p className="mt-2 text-xs text-[#64748B]">
-            {latestVitals.hrDate
-              ? `Updated ${new Date(latestVitals.hrDate).toLocaleDateString()}`
-              : "No heart rate logged yet"}
-          </p>
-        </div>
-
-        <div className="bg-white rounded-xl border border-[#E2E8F0] p-5">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-[#64748B]">Blood Oxygen (SpO2)</span>
-            <Wind className="h-4 w-4 text-[#0D9488]" />
-          </div>
-          <div className="mt-2.5 flex items-baseline gap-1.5">
-            <span className="text-2xl font-bold text-[#163B65] font-mono tabular-nums">
-              {latestVitals.spo2}
-            </span>
-            <span className="text-xs text-[#64748B]">%</span>
-          </div>
-          <p className="mt-2 text-xs text-[#64748B]">
-            {latestVitals.spo2Date
-              ? `Updated ${new Date(latestVitals.spo2Date).toLocaleDateString()}`
-              : "No oxygen reading yet"}
-          </p>
-        </div>
+        ))}
       </div>
+
+      {/* Empty Readings Callout when no readings exist */}
+      {!loading && readings.length === 0 && (
+        <div className="mt-6 rounded-xl border border-[#BFDBFE] bg-[#EFF6FF]/60 p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <AlertCircle className="h-5 w-5 text-[#2563EB] shrink-0 mt-0.5" />
+            <div>
+              <h2 className="text-sm font-bold text-[#163B65]">
+                No health readings available yet. Add your first reading to start monitoring.
+              </h2>
+              <p className="mt-1 text-xs text-[#64748B]">
+                Your vital trends and personalized risk insights appear automatically as you log
+                measurements.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => navigate("/monitoring")}
+            className="rounded-lg bg-[#2563EB] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1D4ED8] whitespace-nowrap shrink-0"
+          >
+            Add First Reading
+          </button>
+        </div>
+      )}
 
       {/* Main Analytics + Daily Risk & Guidance */}
       <div className="mt-6 grid grid-cols-1 lg:grid-cols-3 gap-6">
-        {/* Health Trends Chart */}
         <section className="lg:col-span-2 bg-white rounded-xl border border-[#E2E8F0] p-6">
           <div className="flex items-center justify-between gap-4 mb-5">
             <div>
               <h2 className="text-base font-bold text-[#163B65]">Health Trends</h2>
               <p className="text-xs text-[#64748B]">
-                Recent systolic/diastolic blood pressure and glucose measurements
+                Time-series measurements from your actual recorded vitals
               </p>
             </div>
             <button
@@ -285,10 +580,12 @@ function Dashboard() {
           ) : trendData.length < 2 ? (
             <div className="h-64 flex flex-col items-center justify-center text-center bg-[#F8FAFC] rounded-lg px-6">
               <p className="text-sm font-semibold text-[#163B65]">
-                Log at least two readings to visualize trends
+                {readings.length === 0
+                  ? "No health readings available yet. Add your first reading to start monitoring."
+                  : "Log at least two readings to visualize trends"}
               </p>
               <p className="mt-1 text-xs text-[#64748B]">
-                Your blood pressure and glucose history will plot automatically here.
+                Your recorded vitals will plot here once two or more entries exist.
               </p>
               <button
                 type="button"
@@ -313,51 +610,35 @@ function Dashboard() {
                       fontSize: "12px",
                     }}
                   />
-                  <Line
-                    type="monotone"
-                    dataKey="systolic"
-                    name="Systolic BP (mmHg)"
-                    stroke="#2563EB"
-                    strokeWidth={2.5}
-                    connectNulls
-                    dot={{ r: 3.5 }}
-                  />
-                  <Line
-                    type="monotone"
-                    dataKey="diastolic"
-                    name="Diastolic BP (mmHg)"
-                    stroke="#0D9488"
-                    strokeWidth={2}
-                    connectNulls
-                    dot={{ r: 3 }}
-                  />
-                  <Line
-                    type="monotone"
-                    dataKey="glucose"
-                    name="Glucose (mg/dL)"
-                    stroke="#F59E0B"
-                    strokeWidth={2}
-                    connectNulls
-                    dot={{ r: 3 }}
-                  />
+                  <Line type="monotone" dataKey="systolic" name="Systolic BP (mmHg)" stroke="#2563EB" strokeWidth={2.5} connectNulls dot={{ r: 3.5 }} />
+                  <Line type="monotone" dataKey="diastolic" name="Diastolic BP (mmHg)" stroke="#0D9488" strokeWidth={2} connectNulls dot={{ r: 3 }} />
+                  <Line type="monotone" dataKey="glucose" name="Glucose (mg/dL)" stroke="#F59E0B" strokeWidth={2} connectNulls dot={{ r: 3 }} />
+                  <Line type="monotone" dataKey="spo2" name="SpO2 (%)" stroke="#16A34A" strokeWidth={2} connectNulls dot={{ r: 3 }} />
                 </LineChart>
               </ResponsiveContainer>
             </div>
           )}
         </section>
 
-        {/* Daily Risk Assessment & Plain-Language Recommendations */}
+        {/* Daily Guidance & Doctor Notes */}
         <section className="bg-white rounded-xl border border-[#E2E8F0] p-6 flex flex-col justify-between">
           <div>
             <div className="flex items-center justify-between gap-2">
-              <h2 className="text-base font-bold text-[#163B65]">Daily Risk Check</h2>
-              <StatusBadge status={risk === "Monitoring" ? "neutral" : risk} label={risk === "Monitoring" ? "Ready" : `${risk} Risk`} />
+              <h2 className="text-base font-bold text-[#163B65]">
+                {isGeneralWellness ? "Wellness Summary" : "Daily Status & Guidance"}
+              </h2>
+              <StatusBadge
+                status={risk === "Monitoring" ? "neutral" : risk}
+                label={risk === "Monitoring" ? "No Readings" : `${risk} Risk`}
+              />
             </div>
 
             <p className="mt-2 text-xs text-[#64748B]">
               {latest
-                ? `Based on your latest ${getConditionName(latest.condition)} check (${new Date(latest.recorded_at).toLocaleDateString()})`
-                : "Submit a reading to view your personalized daily health summary."}
+                ? `Based on your latest ${getConditionName(latest.condition)} log (${new Date(
+                    latest.recorded_at
+                  ).toLocaleDateString()})`
+                : "No health readings available yet. Add your first reading to start monitoring."}
             </p>
 
             <div className="mt-5 space-y-3">
@@ -392,14 +673,238 @@ function Dashboard() {
             onClick={() => navigate("/conditions")}
             className="mt-6 w-full rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-4 py-2 text-xs font-semibold text-[#163B65] hover:bg-[#EFF6FF] hover:text-[#2563EB] transition-colors"
           >
-            Manage Monitored Conditions
+            Update Conditions &amp; Profile
           </button>
         </section>
       </div>
 
+      {/* Condition-Specific Risk Stratification & ML History (Only when diagnosed conditions are tracked) */}
+      {!isGeneralWellness && conditions.length > 0 && (
+        <section className="mt-6 bg-white rounded-xl border border-[#E2E8F0] p-6">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-5">
+            <div>
+              <h2 className="text-base font-bold text-[#163B65]">
+                Condition Risk Support &amp; ML Assessments
+              </h2>
+              <p className="text-xs text-[#64748B]">
+                Predictive models run only when sufficient real measurements are present. For
+                clinical decision support only — not a medical diagnosis.
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {/* Diabetes ML Module */}
+            {lowerConditions.includes("diabetes") && diabetesCheck && (
+              <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-5">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-sm font-bold text-[#163B65]">Diabetes Risk Stratification</h3>
+                  <span className="rounded-md bg-white border border-[#E2E8F0] px-2 py-0.5 text-[11px] font-semibold text-[#0D9488]">
+                    ML Model
+                  </span>
+                </div>
+
+                {diabetesCheck.ready && diabetesCheck.payload ? (
+                  <div className="mt-3 space-y-3">
+                    <p className="text-xs text-[#64748B]">
+                      Required glycemic and body-mass inputs are available from your latest logs.
+                    </p>
+                    <button
+                      type="button"
+                      disabled={runningModel === "diabetes"}
+                      onClick={() =>
+                        handleRunMl("diabetes", "/api/ml/diabetes", diabetesCheck.payload!)
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-60"
+                    >
+                      <Activity className="h-3.5 w-3.5" />
+                      <span>
+                        {runningModel === "diabetes"
+                          ? "Calculating Risk..."
+                          : "Run Diabetes Risk Check"}
+                      </span>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="mt-3 space-y-2.5">
+                    <p className="text-xs text-[#64748B]">
+                      Not enough valid data to run the Diabetes ML model yet. Still needed:
+                    </p>
+                    <ul className="text-xs text-[#1E293B] space-y-1 list-disc list-inside">
+                      {diabetesCheck.missing.map((m) => (
+                        <li key={m}>{m}</li>
+                      ))}
+                    </ul>
+                    <div className="pt-1 flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => navigate("/monitoring")}
+                        className="rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-semibold text-[#2563EB] hover:bg-[#EFF6FF]"
+                      >
+                        Log Glucose / HbA1c
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => navigate("/conditions")}
+                        className="rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-medium text-[#1E293B]"
+                      >
+                        Update Profile
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Hypertension ML Module */}
+            {lowerConditions.includes("hypertension") && hypertensionCheck && (
+              <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-5">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-sm font-bold text-[#163B65]">
+                    Hypertension Risk Stratification
+                  </h3>
+                  <span className="rounded-md bg-white border border-[#E2E8F0] px-2 py-0.5 text-[11px] font-semibold text-[#0D9488]">
+                    ML Model
+                  </span>
+                </div>
+
+                {hypertensionCheck.ready && hypertensionCheck.payload ? (
+                  <div className="mt-3 space-y-3">
+                    <p className="text-xs text-[#64748B]">
+                      Latest blood pressure, heart rate, and clinical baseline profile are ready.
+                    </p>
+                    <button
+                      type="button"
+                      disabled={runningModel === "hypertension"}
+                      onClick={() =>
+                        handleRunMl(
+                          "hypertension",
+                          "/api/ml/hypertension",
+                          hypertensionCheck.payload!
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-60"
+                    >
+                      <Activity className="h-3.5 w-3.5" />
+                      <span>
+                        {runningModel === "hypertension"
+                          ? "Calculating Risk..."
+                          : "Run Hypertension Risk Check"}
+                      </span>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="mt-3 space-y-2.5">
+                    <p className="text-xs text-[#64748B]">
+                      Additional baseline or vital fields are needed for Hypertension ML scoring:
+                    </p>
+                    <ul className="text-xs text-[#1E293B] space-y-1 list-disc list-inside">
+                      {hypertensionCheck.missing.map((m) => (
+                        <li key={m}>{m}</li>
+                      ))}
+                    </ul>
+                    <div className="pt-1 flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => navigate("/monitoring")}
+                        className="rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-semibold text-[#2563EB] hover:bg-[#EFF6FF]"
+                      >
+                        Log Blood Pressure
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => navigate("/conditions")}
+                        className="rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-medium text-[#1E293B]"
+                      >
+                        Complete Baseline
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Other Condition Clinical Monitoring Cards */}
+            {conditions
+              .filter(
+                (c) =>
+                  c.condition.toLowerCase() !== "diabetes" &&
+                  c.condition.toLowerCase() !== "hypertension"
+              )
+              .map((c) => {
+                const condReadings = readings.filter(
+                  (r) => r.condition.toLowerCase() === c.condition.toLowerCase()
+                );
+                const latestCondRec = condReadings[0];
+                const condRisk = latestCondRec
+                  ? evaluateRecordRisk(latestCondRec.condition, latestCondRec.readings)
+                  : "Monitoring";
+
+                return (
+                  <div key={c.id} className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-5">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-sm font-bold text-[#163B65]">
+                        {getConditionName(c.condition, c.condition_details)} Monitoring
+                      </h3>
+                      <StatusBadge
+                        status={condRisk === "Monitoring" ? "neutral" : condRisk}
+                        label={condRisk === "Monitoring" ? "Awaiting Vitals" : `${condRisk} Risk`}
+                      />
+                    </div>
+                    <p className="mt-2 text-xs text-[#64748B] leading-relaxed">
+                      {latestCondRec
+                        ? `Last logged on ${new Date(latestCondRec.recorded_at).toLocaleString()}.`
+                        : c.condition.toLowerCase() === "heart_disease"
+                        ? "Log BP, heart rate, and SpO2 in Health Monitoring. Full cardiology ML scoring requires clinical workup inputs from your physician."
+                        : "No readings recorded for this condition yet. Log vitals in Health Monitoring to track trends."}
+                    </p>
+                  </div>
+                );
+              })}
+          </div>
+
+          {/* Persisted ML Prediction History */}
+          {mlHistory.length > 0 && (
+            <div className="mt-6 pt-5 border-t border-[#E2E8F0]">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-[#64748B] mb-3">
+                Recent ML Risk Assessment History
+              </h3>
+              <div className="divide-y divide-[#E2E8F0]">
+                {mlHistory.slice(0, 4).map((item) => (
+                  <div
+                    key={item.id}
+                    className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                  >
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <CheckCircle2 className="h-3.5 w-3.5 text-[#2563EB]" />
+                        <span className="text-sm font-semibold text-[#163B65]">
+                          {item.model_name}
+                        </span>
+                        <span className="text-xs font-mono tabular-nums text-[#64748B]">
+                          {Number(item.probability).toFixed(1)}% probability
+                        </span>
+                      </div>
+                      {item.message && (
+                        <p className="mt-0.5 text-xs text-[#64748B]">{item.message}</p>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-3 shrink-0">
+                      <span className="text-xs text-[#64748B] tabular-nums">
+                        {new Date(item.created_at).toLocaleString()}
+                      </span>
+                      <StatusBadge status={item.risk} label={`${item.risk} Risk`} />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
       {/* Bottom Row: Recent Medical Records & Upcoming Appointments */}
       <div className="mt-6 grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* Recent Records & Lab Results */}
         <section className="bg-white rounded-xl border border-[#E2E8F0] p-6">
           <div className="flex items-center justify-between mb-4">
             <div>
@@ -417,7 +922,7 @@ function Dashboard() {
 
           {readings.length === 0 && labReports.length === 0 ? (
             <div className="py-8 text-center text-sm text-[#64748B]">
-              No medical records recorded yet.
+              No health readings available yet. Add your first reading to start monitoring.
             </div>
           ) : (
             <div className="divide-y divide-[#E2E8F0]">
@@ -465,7 +970,6 @@ function Dashboard() {
           )}
         </section>
 
-        {/* Upcoming Appointments */}
         <section className="bg-white rounded-xl border border-[#E2E8F0] p-6">
           <div className="flex items-center justify-between mb-4">
             <div>

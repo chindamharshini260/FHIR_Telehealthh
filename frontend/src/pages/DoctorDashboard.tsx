@@ -4,11 +4,14 @@ import { useNavigate } from "react-router-dom";
 import {
   Activity,
   Calendar,
+  CheckCircle2,
   Code2,
   FlaskConical,
   Search,
   Send,
+  ShieldCheck,
   Stethoscope,
+  UserCheck,
   X,
 } from "lucide-react";
 import {
@@ -22,6 +25,7 @@ import {
 } from "recharts";
 import { AppShell } from "../layouts/AppShell";
 import { StatusBadge } from "../components/StatusBadge";
+import { useAuth } from "../context/AuthContext";
 import { useToast } from "../context/ToastContext";
 import {
   evaluateRecordRisk,
@@ -31,6 +35,17 @@ import {
   getVitalUnit,
 } from "../utils/clinical";
 import { apiFetch } from "../services/api";
+import {
+  fetchDoctorPatients,
+  fetchPatientProfile,
+  verifyCondition,
+  type DoctorPatientSummary,
+  type PatientProfileBundle,
+} from "../services/profileService";
+import {
+  fetchMlHistory,
+  type MLPredictionHistoryItem,
+} from "../services/mlService";
 
 type HealthRecord = {
   id: string;
@@ -70,11 +85,17 @@ type MLResult = {
 
 function DoctorDashboard() {
   const navigate = useNavigate();
+  const { user, onboardingCompleted, authLoading } = useAuth();
   const { showToast } = useToast();
 
-  const loggedInUser = JSON.parse(localStorage.getItem("loggedInUser") || "null");
-
   const [records, setRecords] = useState<HealthRecord[]>([]);
+  const [doctorPatients, setDoctorPatients] = useState<DoctorPatientSummary[]>([]);
+  const [selectedProfileBundle, setSelectedProfileBundle] =
+    useState<PatientProfileBundle | null>(null);
+  const [selectedMlHistory, setSelectedMlHistory] = useState<MLPredictionHistoryItem[]>([]);
+  const [profileLoading, setProfileLoading] = useState(false);
+  const [verifyingConditionId, setVerifyingConditionId] = useState<string | null>(null);
+
   const [fhirRecords, setFhirRecords] = useState<FHIRRecord[]>([]);
   const [notes, setNotes] = useState<ClinicalNote[]>([]);
   const [loading, setLoading] = useState(true);
@@ -114,33 +135,40 @@ function DoctorDashboard() {
   const [submittingLab, setSubmittingLab] = useState(false);
 
   useEffect(() => {
-    if (!loggedInUser) {
+    if (authLoading) return;
+    if (!user) {
       navigate("/");
       return;
     }
 
-    const userRole = (loggedInUser.role || "").toLowerCase().trim();
+    const userRole = (user.role || "").toLowerCase().trim();
     if (userRole !== "doctor") {
-      navigate(getRoleHomeRoute(userRole));
+      navigate(getRoleHomeRoute(userRole, onboardingCompleted));
       return;
     }
 
     const loadAll = async () => {
       try {
-        const [recRes, notesRes] = await Promise.all([
+        const [recRes, notesRes, rosterRes] = await Promise.all([
           apiFetch("/api/doctor/health-readings"),
           apiFetch("/api/clinical-notes"),
+          fetchDoctorPatients().catch(() => [] as DoctorPatientSummary[]),
         ]);
+
+        let loadedRecords: HealthRecord[] = [];
         if (recRes.ok) {
-          const data: HealthRecord[] = await recRes.json();
-          setRecords(data);
-          if (data.length > 0 && !notePatientId) {
-            setNotePatientId(data[0].patient_id);
-            setLabPatientId(data[0].patient_id);
-          }
+          loadedRecords = await recRes.json();
+          setRecords(loadedRecords);
         }
         if (notesRes.ok) {
           setNotes(await notesRes.json());
+        }
+        setDoctorPatients(rosterRes);
+
+        const defaultPatientId = rosterRes[0]?.id || loadedRecords[0]?.patient_id || "";
+        if (defaultPatientId) {
+          setNotePatientId((prev) => prev || defaultPatientId);
+          setLabPatientId((prev) => prev || defaultPatientId);
         }
       } catch (error) {
         console.error("Doctor dashboard error:", error);
@@ -150,7 +178,90 @@ function DoctorDashboard() {
     };
 
     loadAll();
-  }, [navigate, loggedInUser?.id]);
+  }, [authLoading, navigate, onboardingCompleted, user]);
+
+  useEffect(() => {
+    if (selectedPatient === "all") {
+      setSelectedProfileBundle(null);
+      setSelectedMlHistory([]);
+      return;
+    }
+
+    let cancelled = false;
+    const loadSelectedPatientDetails = async () => {
+      setProfileLoading(true);
+      try {
+        const [bundle, history] = await Promise.all([
+          fetchPatientProfile(selectedPatient),
+          fetchMlHistory(selectedPatient),
+        ]);
+        if (!cancelled) {
+          setSelectedProfileBundle(bundle);
+          setSelectedMlHistory(history);
+        }
+      } catch (error) {
+        console.error("Selected patient profile load error:", error);
+        if (!cancelled) {
+          setSelectedProfileBundle(null);
+          setSelectedMlHistory([]);
+        }
+      } finally {
+        if (!cancelled) setProfileLoading(false);
+      }
+    };
+
+    loadSelectedPatientDetails();
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedPatient]);
+
+  const handleVerifyCondition = async (
+    conditionId: string,
+    nextStatus: "doctor_verified" | "patient_reported"
+  ) => {
+    setVerifyingConditionId(conditionId);
+    try {
+      const updated = await verifyCondition(conditionId, nextStatus);
+      setSelectedProfileBundle((prev) =>
+        prev
+          ? {
+              ...prev,
+              conditions: prev.conditions.map((c) =>
+                c.id === conditionId
+                  ? {
+                      ...c,
+                      verification_status: updated.verification_status || nextStatus,
+                      verified_by: updated.verified_by || user?.id || null,
+                      verified_at: updated.verified_at || new Date().toISOString(),
+                    }
+                  : c
+              ),
+            }
+          : prev
+      );
+      setDoctorPatients((prev) =>
+        prev.map((pat) => ({
+          ...pat,
+          conditions: pat.conditions.map((c) =>
+            c.id === conditionId
+              ? { ...c, verification_status: updated.verification_status || nextStatus }
+              : c
+          ),
+        }))
+      );
+      showToast(
+        nextStatus === "doctor_verified"
+          ? "Condition marked as Doctor-Verified."
+          : "Condition reverted to Patient-Reported.",
+        "success"
+      );
+    } catch (error: any) {
+      showToast(error?.message || "Failed to update verification status.", "error");
+    } finally {
+      setVerifyingConditionId(null);
+    }
+  };
 
   const fetchFHIRRecords = async () => {
     setFhirLoading(true);
@@ -178,6 +289,7 @@ function DoctorDashboard() {
       setMlResult(null);
       const r = record.readings || {};
       const mlInput = {
+        patientId: record.patient_id,
         age: Number(r.age || 55),
         sex: Number(r.sex || 1),
         cp: Number(r.cp || 1),
@@ -202,6 +314,9 @@ function DoctorDashboard() {
       if (!res.ok) throw new Error(data.message || "ML prediction failed");
       setMlResult(data.prediction);
       setMlResultRecordId(record.id);
+      if (data.savedRecord && selectedPatient === record.patient_id) {
+        setSelectedMlHistory((prev) => [data.savedRecord, ...prev]);
+      }
     } catch (err) {
       console.error("ML prediction error:", err);
       showToast("Unable to calculate heart disease ML risk.", "error");
@@ -216,19 +331,36 @@ function DoctorDashboard() {
       setHypertensionMlResult(null);
       const r = record.readings || {};
       const profile = record.ml_profile || {};
+      const rosterPatient = doctorPatients.find((p) => p.id === record.patient_id);
+      const demo = rosterPatient?.profile?.demographics;
+
+      const male =
+        profile.male !== undefined
+          ? Number(profile.male)
+          : demo?.biological_sex === "Male"
+          ? 1
+          : 0;
+      const age = Number(profile.age ?? demo?.age ?? 45);
+      const heightM = (Number(demo?.height_cm) || 170) / 100;
+      const weightKg = Number(demo?.weight_kg) || 70;
+      const computedBmi = Number((weightKg / (heightM * heightM)).toFixed(1));
+
       const mlInput = {
-        male: Number(profile.male ?? 0),
-        age: Number(profile.age ?? 45),
-        currentSmoker: Number(profile.currentSmoker ?? 0),
+        patientId: record.patient_id,
+        male,
+        age,
+        currentSmoker: Number(
+          profile.currentSmoker ?? (demo?.smoking_history === "current" ? 1 : 0)
+        ),
         cigsPerDay: Number(profile.cigsPerDay ?? 0),
         BPMeds: Number(profile.BPMeds ?? 0),
         diabetes: Number(profile.diabetes ?? 0),
         totChol: Number(profile.totChol ?? 195),
         sysBP: Number(r.systolic || 120),
         diaBP: Number(r.diastolic || 80),
-        BMI: Number(profile.BMI ?? 24.5),
+        BMI: Number(profile.BMI ?? computedBmi),
         heartRate: Number(r.heartRate || 72),
-        glucose: Number(profile.glucose ?? 95),
+        glucose: Number(profile.glucose ?? r.glucose ?? 95),
       };
 
       const res = await apiFetch("/api/ml/hypertension", {
@@ -240,6 +372,9 @@ function DoctorDashboard() {
       if (!res.ok) throw new Error(data.message || "Hypertension ML failed");
       setHypertensionMlResult(data.prediction);
       setHypertensionMlResultRecordId(record.id);
+      if (data.savedRecord && selectedPatient === record.patient_id) {
+        setSelectedMlHistory((prev) => [data.savedRecord, ...prev]);
+      }
     } catch (err) {
       console.error("Hypertension ML error:", err);
       showToast("Unable to calculate hypertension ML risk.", "error");
@@ -254,17 +389,29 @@ function DoctorDashboard() {
       setDiabetesMlResult(null);
       const r = record.readings || {};
       const profile = record.ml_profile || {};
+      const rosterPatient = doctorPatients.find((p) => p.id === record.patient_id);
+      const demo = rosterPatient?.profile?.demographics;
 
-      const heightM = (Number(r.height) || 170) / 100;
-      const weightKg = Number(r.weight) || 70;
-      const bmi = Number((weightKg / (heightM * heightM)).toFixed(1));
+      const heightM = (Number(r.height || demo?.height_cm) || 170) / 100;
+      const weightKg = Number(r.weight || demo?.weight_kg) || 70;
+      const bmi = Number(
+        r.bmi || (weightKg / (heightM * heightM)).toFixed(1)
+      );
+
+      const gender =
+        demo?.biological_sex === "Male" || profile.male === 1 ? "Male" : "Female";
 
       const mlInput = {
-        gender: profile.male === 1 ? "Male" : "Female",
-        age: Number(profile.age || 45),
-        hypertension: profile.BPMeds === 1 || Number(r.systolic || 120) >= 140 ? 1 : 0,
+        patientId: record.patient_id,
+        gender,
+        age: Number(profile.age || demo?.age || 45),
+        hypertension:
+          profile.BPMeds === 1 || Number(r.systolic || 120) >= 140 ? 1 : 0,
         heart_disease: 0,
-        smoking_history: r.smoking_history || (profile.currentSmoker === 1 ? "current" : "never"),
+        smoking_history:
+          r.smoking_history ||
+          demo?.smoking_history ||
+          (profile.currentSmoker === 1 ? "current" : "never"),
         bmi,
         HbA1c_level: Number(r.hba1c || 5.8),
         blood_glucose_level: Number(r.glucose || 110),
@@ -279,6 +426,9 @@ function DoctorDashboard() {
       if (!res.ok) throw new Error(data.message || "Diabetes ML failed");
       setDiabetesMlResult(data.prediction);
       setDiabetesMlResultRecordId(record.id);
+      if (data.savedRecord && selectedPatient === record.patient_id) {
+        setSelectedMlHistory((prev) => [data.savedRecord, ...prev]);
+      }
     } catch (err) {
       console.error("Diabetes ML error:", err);
       showToast("Unable to calculate diabetes ML risk.", "error");
@@ -302,8 +452,8 @@ function DoctorDashboard() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           patientId: targetPatient,
-          doctorId: loggedInUser?.id,
-          doctorName: loggedInUser?.name,
+          doctorId: user?.id,
+          doctorName: user?.name,
           note: noteText.trim(),
           recommendation: recommendationText.trim(),
         }),
@@ -341,8 +491,8 @@ function DoctorDashboard() {
         body: JSON.stringify({
           patientId: targetId,
           patientName: patObj?.name || "Patient",
-          doctorId: loggedInUser?.id,
-          doctorName: loggedInUser?.name,
+          doctorId: user?.id,
+          doctorName: user?.name,
           testName: labTestName.trim(),
           testCategory: labCategory,
           priority: labPriority,
@@ -367,8 +517,37 @@ function DoctorDashboard() {
   const patients = useMemo(() => {
     const map = new Map<
       string,
-      { id: string; name: string; latestRecord: HealthRecord; conditions: Set<string>; count: number }
+      {
+        id: string;
+        name: string;
+        latestRecord: HealthRecord | null;
+        conditions: Set<string>;
+        count: number;
+        hasNoDiagnosed: boolean;
+      }
     >();
+
+    doctorPatients.forEach((p) => {
+      const condSet = new Set<string>(p.conditions.map((c) => c.condition));
+      map.set(p.id, {
+        id: p.id,
+        name: p.name,
+        latestRecord: p.latestReading
+          ? {
+              id: p.latestReading.id,
+              patient_id: p.id,
+              patient_name: p.name,
+              condition: p.latestReading.condition,
+              readings: p.latestReading.readings,
+              recorded_at: p.latestReading.recorded_at,
+            }
+          : null,
+        conditions: condSet,
+        count: p.readingCount,
+        hasNoDiagnosed: p.profile?.has_no_diagnosed_conditions ?? false,
+      });
+    });
+
     records.forEach((record) => {
       const existing = map.get(record.patient_id);
       if (!existing) {
@@ -378,19 +557,25 @@ function DoctorDashboard() {
           latestRecord: record,
           conditions: new Set([record.condition]),
           count: 1,
+          hasNoDiagnosed: false,
         });
       } else {
+        if (!existing.latestRecord) {
+          existing.latestRecord = record;
+        }
         existing.conditions.add(record.condition);
-        existing.count += 1;
+        existing.count = Math.max(existing.count, 1);
       }
     });
-    return Array.from(map.values());
-  }, [records]);
 
-  const conditions = useMemo(
-    () => Array.from(new Set(records.map((r) => r.condition))),
-    [records]
-  );
+    return Array.from(map.values());
+  }, [doctorPatients, records]);
+
+  const conditions = useMemo(() => {
+    const set = new Set<string>(records.map((r) => r.condition));
+    doctorPatients.forEach((p) => p.conditions.forEach((c) => set.add(c.condition)));
+    return Array.from(set);
+  }, [doctorPatients, records]);
 
   const filteredPatients = useMemo(() => {
     const q = searchQuery.toLowerCase().trim();
@@ -550,7 +735,14 @@ function DoctorDashboard() {
 
         <select
           value={selectedPatient}
-          onChange={(e) => setSelectedPatient(e.target.value)}
+          onChange={(e) => {
+            const val = e.target.value;
+            setSelectedPatient(val);
+            if (val !== "all") {
+              setNotePatientId(val);
+              setLabPatientId(val);
+            }
+          }}
           aria-label="Filter by patient"
           className="rounded-lg border border-[#E2E8F0] bg-white px-3.5 py-2 text-sm text-[#1E293B] focus:outline-none focus:border-[#2563EB]"
         >
@@ -605,8 +797,15 @@ function DoctorDashboard() {
           ) : (
             <div className="divide-y divide-[#E2E8F0]">
               {filteredPatients.map((p) => {
-                const risk = evaluateRecordRisk(p.latestRecord.condition, p.latestRecord.readings);
+                const risk = p.latestRecord
+                  ? evaluateRecordRisk(p.latestRecord.condition, p.latestRecord.readings)
+                  : "Monitoring";
                 const isSelected = selectedPatient === p.id;
+                const condSummary = p.hasNoDiagnosed
+                  ? "General Wellness"
+                  : p.conditions.size > 0
+                  ? Array.from(p.conditions).map((c) => getConditionName(c)).join(", ")
+                  : "Pending Onboarding";
                 return (
                   <button
                     key={p.id}
@@ -623,7 +822,7 @@ function DoctorDashboard() {
                     <div className="min-w-0">
                       <div className="text-sm font-semibold text-[#163B65] truncate">{p.name}</div>
                       <div className="text-xs text-[#64748B] mt-0.5 truncate">
-                        {Array.from(p.conditions).map(getConditionName).join(", ")} · {p.count} logs
+                        {condSummary} · {p.count} {p.count === 1 ? "log" : "logs"}
                       </div>
                     </div>
                     <StatusBadge status={risk} />
@@ -675,6 +874,207 @@ function DoctorDashboard() {
           )}
         </section>
       </div>
+
+      {/* Selected Patient Profile & Verification Panel */}
+      {selectedPatient !== "all" && (
+        <section className="mt-6 bg-white rounded-xl border border-[#E2E8F0] p-6">
+          <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-[#E2E8F0]">
+            <div className="flex items-center gap-2.5">
+              <UserCheck className="h-5 w-5 text-[#2563EB]" />
+              <div>
+                <h2 className="text-base font-bold text-[#163B65]">
+                  Patient Health Profile &amp; Condition Verification
+                </h2>
+                <p className="text-xs text-[#64748B]">
+                  Review self-reported diagnoses from onboarding and confirm clinically verified conditions.
+                </p>
+              </div>
+            </div>
+            {selectedProfileBundle?.patient && (
+              <span className="text-xs text-[#64748B]">
+                {selectedProfileBundle.patient.name} ·{" "}
+                <span className="font-mono">{selectedProfileBundle.patient.email}</span>
+              </span>
+            )}
+          </div>
+
+          {profileLoading ? (
+            <div className="py-6 space-y-3">
+              <div className="h-14 rounded-lg bg-[#F8FAFC] animate-pulse" />
+              <div className="h-14 rounded-lg bg-[#F8FAFC] animate-pulse" />
+            </div>
+          ) : !selectedProfileBundle ? (
+            <div className="py-6 text-xs text-[#64748B]">
+              Unable to load detailed profile for this patient.
+            </div>
+          ) : (
+            <div className="mt-4 space-y-5">
+              {/* Demographics Bar */}
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+                <div className="rounded-lg bg-[#F8FAFC] p-3">
+                  <div className="text-[11px] text-[#64748B]">Age</div>
+                  <div className="text-sm font-bold text-[#163B65] font-mono tabular-nums">
+                    {selectedProfileBundle.profile.demographics?.age ?? "—"}
+                  </div>
+                </div>
+                <div className="rounded-lg bg-[#F8FAFC] p-3">
+                  <div className="text-[11px] text-[#64748B]">Biological Sex</div>
+                  <div className="text-sm font-bold text-[#163B65]">
+                    {selectedProfileBundle.profile.demographics?.biological_sex || "—"}
+                  </div>
+                </div>
+                <div className="rounded-lg bg-[#F8FAFC] p-3">
+                  <div className="text-[11px] text-[#64748B]">Smoking History</div>
+                  <div className="text-sm font-bold text-[#163B65] capitalize">
+                    {selectedProfileBundle.profile.demographics?.smoking_history || "—"}
+                  </div>
+                </div>
+                <div className="rounded-lg bg-[#F8FAFC] p-3">
+                  <div className="text-[11px] text-[#64748B]">Height</div>
+                  <div className="text-sm font-bold text-[#163B65] font-mono tabular-nums">
+                    {selectedProfileBundle.profile.demographics?.height_cm
+                      ? `${selectedProfileBundle.profile.demographics.height_cm} cm`
+                      : "—"}
+                  </div>
+                </div>
+                <div className="rounded-lg bg-[#F8FAFC] p-3">
+                  <div className="text-[11px] text-[#64748B]">Weight</div>
+                  <div className="text-sm font-bold text-[#163B65] font-mono tabular-nums">
+                    {selectedProfileBundle.profile.demographics?.weight_kg
+                      ? `${selectedProfileBundle.profile.demographics.weight_kg} kg`
+                      : "—"}
+                  </div>
+                </div>
+              </div>
+
+              {/* Reported / Verified Conditions */}
+              {selectedProfileBundle.profile.has_no_diagnosed_conditions ? (
+                <div className="rounded-lg border border-[#CCFBF1] bg-[#F0FDFA] p-4 flex items-center justify-between gap-3">
+                  <div>
+                    <div className="text-sm font-bold text-[#163B65]">
+                      No Diagnosed Chronic Condition Reported
+                    </div>
+                    <p className="text-xs text-[#64748B] mt-0.5">
+                      Patient is enrolled in general preventive wellness monitoring.
+                    </p>
+                  </div>
+                  <StatusBadge status="completed" label="General Wellness" />
+                </div>
+              ) : selectedProfileBundle.conditions.length === 0 ? (
+                <div className="rounded-lg bg-[#F8FAFC] p-4 text-xs text-[#64748B]">
+                  Patient has not completed condition selection yet.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {selectedProfileBundle.conditions.map((cond) => {
+                    const isVerified = cond.verification_status === "doctor_verified";
+                    const details = cond.condition_details || {};
+                    const detailEntries = Object.entries(details).filter(
+                      ([k, v]) => k !== "custom_name" && v !== "" && v !== null && v !== undefined
+                    );
+                    return (
+                      <div
+                        key={cond.id}
+                        className="rounded-xl border border-[#E2E8F0] p-4 flex flex-col justify-between gap-3"
+                      >
+                        <div>
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="text-sm font-bold text-[#163B65]">
+                              {getConditionName(cond.condition, cond.condition_details)}
+                            </div>
+                            <StatusBadge
+                              status={isVerified ? "approved" : "pending"}
+                              label={isVerified ? "Doctor-Verified" : "Patient-Reported"}
+                            />
+                          </div>
+
+                          {cond.diagnosed_notes && (
+                            <p className="mt-1.5 text-xs text-[#64748B]">
+                              Patient notes: {cond.diagnosed_notes}
+                            </p>
+                          )}
+
+                          {detailEntries.length > 0 && (
+                            <div className="mt-2.5 flex flex-wrap gap-x-4 gap-y-1 text-xs text-[#1E293B]">
+                              {detailEntries.map(([k, v]) => (
+                                <span key={k}>
+                                  <span className="text-[#64748B] capitalize">
+                                    {k.replace(/_/g, " ")}:
+                                  </span>{" "}
+                                  <strong className="font-medium">{String(v)}</strong>
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="flex items-center justify-between pt-2 border-t border-[#E2E8F0]">
+                          <span className="text-[11px] text-[#64748B]">
+                            Source: {cond.source === "doctor_verified" ? "Clinician" : "Patient Onboarding"}
+                          </span>
+                          {isVerified ? (
+                            <button
+                              type="button"
+                              disabled={verifyingConditionId === cond.id}
+                              onClick={() => handleVerifyCondition(cond.id, "patient_reported")}
+                              className="inline-flex items-center gap-1 rounded-lg border border-[#E2E8F0] px-2.5 py-1 text-xs font-medium text-[#64748B] hover:text-[#1E293B] disabled:opacity-50"
+                            >
+                              <CheckCircle2 className="h-3.5 w-3.5 text-[#16A34A]" />
+                              <span>Verified</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={verifyingConditionId === cond.id}
+                              onClick={() => handleVerifyCondition(cond.id, "doctor_verified")}
+                              className="inline-flex items-center gap-1 rounded-lg bg-[#0D9488] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0F766E] disabled:opacity-50"
+                            >
+                              <ShieldCheck className="h-3.5 w-3.5" />
+                              <span>
+                                {verifyingConditionId === cond.id ? "Verifying..." : "Verify Condition"}
+                              </span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Saved ML Prediction History for Selected Patient */}
+              {selectedMlHistory.length > 0 && (
+                <div className="pt-2">
+                  <h3 className="text-xs font-bold uppercase tracking-wide text-[#64748B] mb-2.5">
+                    Saved ML Risk Stratification History
+                  </h3>
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                    {selectedMlHistory.slice(0, 6).map((item) => (
+                      <div
+                        key={item.id}
+                        className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-3"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold text-[#163B65]">{item.model_name}</span>
+                          <StatusBadge status={item.risk} label={`${item.risk} Risk`} />
+                        </div>
+                        <div className="mt-1.5 flex items-center justify-between text-xs text-[#64748B]">
+                          <span className="font-mono tabular-nums text-[#1E293B]">
+                            Probability: {item.probability}%
+                          </span>
+                          <span className="tabular-nums">
+                            {new Date(item.created_at).toLocaleDateString()}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Patient Health Records + ML Risk Stratification */}
       <section className="mt-6 bg-white rounded-xl border border-[#E2E8F0] p-6">

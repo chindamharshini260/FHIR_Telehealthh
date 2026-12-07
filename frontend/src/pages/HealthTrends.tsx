@@ -12,6 +12,7 @@ import {
   YAxis,
 } from "recharts";
 import { AppShell } from "../layouts/AppShell";
+import { useAuth } from "../context/AuthContext";
 import { getConditionName, getRoleHomeRoute } from "../utils/clinical";
 import { apiFetch } from "../services/api";
 
@@ -56,35 +57,43 @@ const TREND_OPTIONS: TrendOption[] = [
   { condition: "thyroid", field: "tsh", label: "TSH", unit: "mIU/L" },
   { condition: "thyroid", field: "t3", label: "T3", unit: "ng/dL" },
   { condition: "thyroid", field: "t4", label: "T4", unit: "ug/dL" },
+  { condition: "general", field: "systolic", label: "Systolic BP", unit: "mmHg" },
+  { condition: "general", field: "diastolic", label: "Diastolic BP", unit: "mmHg" },
+  { condition: "general", field: "heartRate", label: "Heart Rate", unit: "BPM" },
+  { condition: "general", field: "spo2", label: "SpO2", unit: "%" },
+  { condition: "general", field: "bmi", label: "BMI", unit: "kg/m2" },
+  { condition: "other", field: "systolic", label: "Systolic BP", unit: "mmHg" },
+  { condition: "other", field: "heartRate", label: "Heart Rate", unit: "BPM" },
+  { condition: "other", field: "spo2", label: "SpO2", unit: "%" },
 ];
 
 function HealthTrends() {
   const navigate = useNavigate();
+  const { user, authLoading } = useAuth();
 
   const [history, setHistory] = useState<HealthReading[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedTrend, setSelectedTrend] = useState("hypertension-systolic");
 
-  const loggedInUser = JSON.parse(localStorage.getItem("loggedInUser") || "null");
-
   useEffect(() => {
-    if (!loggedInUser) {
+    if (authLoading) return;
+    if (!user) {
       navigate("/");
       return;
     }
 
-    const userRole = (loggedInUser.role || "").toLowerCase().trim();
+    const userRole = (user.role || "").toLowerCase().trim();
     if (userRole !== "patient") {
       navigate(getRoleHomeRoute(userRole));
       return;
     }
 
-    apiFetch(`/api/health-readings/${loggedInUser.id}`)
+    apiFetch(`/api/health-readings/${encodeURIComponent(user.id)}`)
       .then((res) => (res.ok ? res.json() : []))
       .then((data) => setHistory(data))
       .catch((err) => console.error("Error fetching trends:", err))
       .finally(() => setLoading(false));
-  }, [navigate, loggedInUser?.id]);
+  }, [authLoading, user, navigate]);
 
   const availableTrends = useMemo(
     () =>
@@ -153,7 +162,9 @@ function HealthTrends() {
         <div className="h-96 rounded-xl border border-[#E2E8F0] bg-white animate-pulse" />
       ) : availableTrends.length === 0 ? (
         <div className="bg-white rounded-xl border border-[#E2E8F0] p-12 text-center max-w-xl mx-auto">
-          <h2 className="text-lg font-bold text-[#163B65]">Not enough trend data yet</h2>
+          <h2 className="text-lg font-bold text-[#163B65]">
+            No health readings available yet. Add your first reading to start monitoring.
+          </h2>
           <p className="mt-2 text-sm text-[#64748B]">
             Add health readings in Daily Monitoring to unlock interactive time-series charts.
           </p>
@@ -167,7 +178,6 @@ function HealthTrends() {
         </div>
       ) : (
         <div className="space-y-6">
-          {/* Selector + Main Chart */}
           <section className="bg-white rounded-xl border border-[#E2E8F0] p-6">
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 pb-5 border-b border-[#E2E8F0]">
               <div>
@@ -244,7 +254,6 @@ function HealthTrends() {
             )}
           </section>
 
-          {/* Quick Trend Switcher Cards */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
             {availableTrends.slice(0, 6).map((option) => {
               const matching = history.filter(

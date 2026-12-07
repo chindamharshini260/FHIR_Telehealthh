@@ -4,6 +4,7 @@ import { useNavigate } from "react-router-dom";
 import { Calendar, Clock } from "lucide-react";
 import { AppShell } from "../layouts/AppShell";
 import { StatusBadge } from "../components/StatusBadge";
+import { useAuth } from "../context/AuthContext";
 import { useToast } from "../context/ToastContext";
 import { getRoleHomeRoute } from "../utils/clinical";
 import { apiFetch } from "../services/api";
@@ -25,9 +26,8 @@ type Appointment = {
 
 function Appointments() {
   const navigate = useNavigate();
+  const { user, onboardingCompleted, authLoading } = useAuth();
   const { showToast } = useToast();
-
-  const loggedInUser = JSON.parse(localStorage.getItem("loggedInUser") || "null");
 
   const [doctors, setDoctors] = useState<Doctor[]>([]);
   const [appointments, setAppointments] = useState<Appointment[]>([]);
@@ -37,24 +37,25 @@ function Appointments() {
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    if (!loggedInUser) {
+    if (authLoading) return;
+    if (!user) {
       navigate("/");
       return;
     }
 
-    const userRole = (loggedInUser.role || "").toLowerCase().trim();
+    const userRole = (user.role || "").toLowerCase().trim();
     if (userRole === "doctor") {
       navigate("/doctor/appointments");
       return;
     }
     if (userRole !== "patient") {
-      navigate(getRoleHomeRoute(userRole));
+      navigate(getRoleHomeRoute(userRole, onboardingCompleted));
       return;
     }
 
     fetchDoctors();
-    fetchAppointments();
-  }, [navigate, loggedInUser?.id]);
+    fetchAppointments(user.id);
+  }, [authLoading, navigate, onboardingCompleted, user]);
 
   const fetchDoctors = async () => {
     try {
@@ -65,9 +66,9 @@ function Appointments() {
     }
   };
 
-  const fetchAppointments = async () => {
+  const fetchAppointments = async (patientId: string) => {
     try {
-      const res = await apiFetch(`/api/appointments/patient/${loggedInUser.id}`);
+      const res = await apiFetch(`/api/appointments/patient/${encodeURIComponent(patientId)}`);
       if (res.ok) setAppointments(await res.json());
     } catch (error) {
       console.error("Appointment fetch error:", error);
@@ -76,6 +77,7 @@ function Appointments() {
 
   const requestAppointment = async (e: FormEvent) => {
     e.preventDefault();
+    if (!user) return;
     if (!doctorId || !appointmentDate) {
       showToast("Please select a doctor and appointment date.", "error");
       return;
@@ -87,7 +89,7 @@ function Appointments() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          patientId: loggedInUser.id,
+          patientId: user.id,
           doctorId,
           appointmentDate,
           reason,
@@ -104,7 +106,7 @@ function Appointments() {
       setDoctorId("");
       setAppointmentDate("");
       setReason("");
-      await fetchAppointments();
+      await fetchAppointments(user.id);
     } catch (error) {
       console.error(error);
       showToast("Unable to connect to server.", "error");

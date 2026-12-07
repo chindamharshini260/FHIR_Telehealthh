@@ -2,7 +2,9 @@ import { useState } from "react";
 import type { FormEvent } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { ArrowLeft, Eye, EyeOff, Lock, Mail, ShieldCheck } from "lucide-react";
+import loginVisual from "../assets/images/telehealth_login_visual_1796460353244.jpg";
 import { BrandLogo } from "../components/BrandLogo";
+import { useAuth } from "../context/AuthContext";
 import { useToast } from "../context/ToastContext";
 import { getRoleHomeRoute } from "../utils/clinical";
 import { apiFetch } from "../services/api";
@@ -10,6 +12,7 @@ import { apiFetch } from "../services/api";
 function Login() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
+  const { setSession } = useAuth();
   const { showToast } = useToast();
 
   const portalHint = searchParams.get("role") || "";
@@ -62,9 +65,12 @@ function Login() {
         return;
       }
 
-      localStorage.setItem("loggedInUser", JSON.stringify(data.user));
+      const onboardingCompleted =
+        data.onboardingCompleted !== undefined ? Boolean(data.onboardingCompleted) : true;
+      setSession(data.user, data.token || null, onboardingCompleted);
+
       showToast(`Signed in as ${data.user.name}`, "success");
-      navigate(getRoleHomeRoute(data.user?.role));
+      navigate(getRoleHomeRoute(data.user?.role, onboardingCompleted));
     } catch (error) {
       console.error(error);
       setErrorMessage("Unable to connect to authentication server.");
@@ -154,7 +160,7 @@ function Login() {
 
             <div className="my-6 rounded-xl overflow-hidden border border-[#BFDBFE]/60 bg-[#EFF6FF]">
               <img
-                src="/src/assets/images/telehealth_login_visual_1796460353244.jpg"
+                src={loginVisual}
                 alt="Minimalist healthcare pulse and stethoscope medical illustration"
                 referrerPolicy="no-referrer"
                 className="w-full h-56 sm:h-64 object-cover"

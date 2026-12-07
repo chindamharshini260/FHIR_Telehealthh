@@ -8,6 +8,12 @@ const isSinglePortPreview =
 
 export const API_BASE_URL = isSinglePortPreview ? "" : rawBaseUrl;
 
+let tokenGetter: () => string | null = () => null;
+
+export function registerTokenGetter(getter: () => string | null) {
+  tokenGetter = getter;
+}
+
 export function apiUrl(path: string): string {
   const normalized = path.startsWith("/") ? path : `/${path}`;
   return `${API_BASE_URL}${normalized}`;
@@ -17,5 +23,18 @@ export async function apiFetch(
   path: string,
   init?: RequestInit
 ): Promise<Response> {
-  return fetch(apiUrl(path), init);
+  const headers = new Headers(init?.headers || {});
+  if (!headers.has("X-Requested-With")) {
+    headers.set("X-Requested-With", "XMLHttpRequest");
+  }
+  const token = tokenGetter();
+  if (token && !headers.has("Authorization")) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+
+  return fetch(apiUrl(path), {
+    ...init,
+    headers,
+    credentials: "include",
+  });
 }

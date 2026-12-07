@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { ArrowRight, Download, FileText, Plus } from "lucide-react";
 import { AppShell } from "../layouts/AppShell";
 import { StatusBadge } from "../components/StatusBadge";
+import { useAuth } from "../context/AuthContext";
 import {
   evaluateRecordRisk,
   getConditionName,
@@ -36,21 +37,21 @@ type LabReport = {
 
 function HealthHistory() {
   const navigate = useNavigate();
+  const { user, authLoading } = useAuth();
 
   const [history, setHistory] = useState<HealthReading[]>([]);
   const [labReports, setLabReports] = useState<LabReport[]>([]);
   const [filterCondition, setFilterCondition] = useState("all");
   const [loading, setLoading] = useState(true);
 
-  const loggedInUser = JSON.parse(localStorage.getItem("loggedInUser") || "null");
-
   useEffect(() => {
-    if (!loggedInUser) {
+    if (authLoading) return;
+    if (!user) {
       navigate("/");
       return;
     }
 
-    const userRole = (loggedInUser.role || "").toLowerCase().trim();
+    const userRole = (user.role || "").toLowerCase().trim();
     if (userRole !== "patient") {
       navigate(getRoleHomeRoute(userRole));
       return;
@@ -59,8 +60,8 @@ function HealthHistory() {
     const fetchData = async () => {
       try {
         const [histRes, labsRes] = await Promise.all([
-          apiFetch(`/api/health-readings/${loggedInUser.id}`),
-          apiFetch(`/api/lab-reports?patientId=${encodeURIComponent(loggedInUser.id)}`),
+          apiFetch(`/api/health-readings/${encodeURIComponent(user.id)}`),
+          apiFetch(`/api/lab-reports?patientId=${encodeURIComponent(user.id)}`),
         ]);
         if (histRes.ok) setHistory(await histRes.json());
         if (labsRes.ok) setLabReports(await labsRes.json());
@@ -72,7 +73,7 @@ function HealthHistory() {
     };
 
     fetchData();
-  }, [navigate, loggedInUser?.id]);
+  }, [authLoading, user, navigate]);
 
   const conditionsList = useMemo(
     () => Array.from(new Set(history.map((h) => h.condition))),
@@ -112,7 +113,6 @@ function HealthHistory() {
         </div>
       }
     >
-      {/* Summary Row */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-6">
         <div className="bg-white rounded-xl border border-[#E2E8F0] p-5">
           <span className="text-xs font-medium text-[#64748B]">Total Vital Logs</span>
@@ -121,7 +121,7 @@ function HealthHistory() {
           </div>
         </div>
         <div className="bg-white rounded-xl border border-[#E2E8F0] p-5">
-          <span className="text-xs font-medium text-[#64748B]">Conditions Monitored</span>
+          <span className="text-xs font-medium text-[#64748B]">Tracked Categories</span>
           <div className="mt-2 text-2xl font-bold text-[#163B65] font-mono tabular-nums">
             {conditionsList.length}
           </div>
@@ -134,7 +134,6 @@ function HealthHistory() {
         </div>
       </div>
 
-      {/* Vital Readings Timeline */}
       <section className="bg-white rounded-xl border border-[#E2E8F0] p-6">
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 mb-5">
           <div>
@@ -166,7 +165,9 @@ function HealthHistory() {
           </div>
         ) : filtered.length === 0 ? (
           <div className="py-10 text-center bg-[#F8FAFC] rounded-lg">
-            <p className="text-sm font-semibold text-[#163B65]">No health readings yet</p>
+            <p className="text-sm font-semibold text-[#163B65]">
+              No health readings available yet. Add your first reading to start monitoring.
+            </p>
             <p className="mt-1 text-xs text-[#64748B]">
               Your recorded measurements will appear here after your first entry.
             </p>
@@ -215,7 +216,6 @@ function HealthHistory() {
         )}
       </section>
 
-      {/* Diagnostic Laboratory Reports */}
       <section className="mt-6 bg-white rounded-xl border border-[#E2E8F0] p-6">
         <div className="mb-4">
           <h2 className="text-base font-bold text-[#163B65]">Diagnostic Laboratory Reports</h2>

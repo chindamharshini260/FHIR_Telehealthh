@@ -17,6 +17,7 @@ import {
   X,
 } from "lucide-react";
 import { BrandLogo } from "../components/BrandLogo";
+import { useAuth } from "../context/AuthContext";
 import { apiFetch } from "../services/api";
 
 interface NotificationItem {
@@ -38,18 +39,29 @@ interface AppShellProps {
 export function AppShell({ title, subtitle, action, children }: AppShellProps) {
   const navigate = useNavigate();
   const location = useLocation();
+  const { user, onboardingCompleted, authLoading, logout } = useAuth();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const notifRef = useRef<HTMLDivElement | null>(null);
 
-  const loggedInUser = JSON.parse(localStorage.getItem("loggedInUser") || "null");
-  const role = (loggedInUser?.role || "patient").toLowerCase().trim();
+  const role = (user?.role || "patient").toLowerCase().trim();
 
   useEffect(() => {
-    if (!loggedInUser?.id) return;
+    if (authLoading) return;
+    if (!user) {
+      navigate("/");
+      return;
+    }
+    if (role === "patient" && !onboardingCompleted && location.pathname !== "/onboarding") {
+      navigate("/onboarding");
+    }
+  }, [authLoading, user, role, onboardingCompleted, location.pathname, navigate]);
+
+  useEffect(() => {
+    if (!user?.id) return;
     let active = true;
-    apiFetch(`/api/notifications?userId=${encodeURIComponent(loggedInUser.id)}&role=${encodeURIComponent(role)}`)
+    apiFetch("/api/notifications")
       .then((res) => (res.ok ? res.json() : []))
       .then((data) => {
         if (active && Array.isArray(data)) {
@@ -60,7 +72,7 @@ export function AppShell({ title, subtitle, action, children }: AppShellProps) {
     return () => {
       active = false;
     };
-  }, [loggedInUser?.id, role]);
+  }, [user?.id, role]);
 
   useEffect(() => {
     const handleOutside = (e: MouseEvent) => {
@@ -89,7 +101,7 @@ export function AppShell({ title, subtitle, action, children }: AppShellProps) {
       : [
           { label: "Dashboard", path: "/dashboard", icon: LayoutDashboard },
           { label: "Health Monitoring", path: "/monitoring", icon: HeartPulse },
-          { label: "My Conditions", path: "/conditions", icon: Activity },
+          { label: "Health Profile", path: "/conditions", icon: Activity },
           { label: "Health History", path: "/history", icon: ClipboardList },
           { label: "Health Trends", path: "/trends", icon: TrendingUp },
           { label: "Appointments", path: "/appointments", icon: Calendar },
@@ -104,8 +116,8 @@ export function AppShell({ title, subtitle, action, children }: AppShellProps) {
       ? "Administrator"
       : "Patient";
 
-  const logout = () => {
-    localStorage.removeItem("loggedInUser");
+  const handleLogout = async () => {
+    await logout();
     navigate("/");
   };
 
@@ -190,7 +202,7 @@ export function AppShell({ title, subtitle, action, children }: AppShellProps) {
             <div className="p-4 border-t border-[#E2E8F0]">
               <button
                 type="button"
-                onClick={logout}
+                onClick={handleLogout}
                 className="w-full flex items-center justify-center gap-2 rounded-lg border border-[#E2E8F0] px-4 py-2 text-sm font-medium text-[#1E293B] hover:bg-[#F8FAFC]"
               >
                 <LogOut className="h-4 w-4" />
@@ -295,11 +307,11 @@ export function AppShell({ title, subtitle, action, children }: AppShellProps) {
             {/* Profile Info */}
             <div className="hidden sm:flex items-center gap-2.5 pl-2 border-l border-[#E2E8F0]">
               <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#EFF6FF] text-xs font-bold text-[#2563EB] shrink-0">
-                {(loggedInUser?.name || "U").charAt(0).toUpperCase()}
+                {(user?.name || "U").charAt(0).toUpperCase()}
               </div>
               <div className="text-left leading-tight">
                 <div className="text-xs font-semibold text-[#1E293B] whitespace-nowrap">
-                  {loggedInUser?.name || "User"}
+                  {user?.name || "User"}
                 </div>
                 <div className="text-[11px] text-[#64748B] whitespace-nowrap">
                   {roleLabel}
@@ -309,7 +321,7 @@ export function AppShell({ title, subtitle, action, children }: AppShellProps) {
 
             <button
               type="button"
-              onClick={logout}
+              onClick={handleLogout}
               className="flex items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-medium text-[#1E293B] hover:bg-[#F8FAFC] transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#2563EB]"
             >
               <LogOut className="h-3.5 w-3.5 text-[#64748B]" />

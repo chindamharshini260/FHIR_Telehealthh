@@ -1,10 +1,12 @@
-import type { Request, Response } from "express";
-import { pool, useMockDb } from "../config/db.js";
+import type { Response } from "express";
+import { normalizePatientIdForQuery, pool, useMockDb } from "../config/db.js";
+import { idsMatch, type AuthenticatedRequest } from "../middleware/auth.js";
 import { mockObservations } from "../models/mockStore.js";
 import type { FHIRObservation } from "../models/types.js";
 
-export async function createObservation(req: Request, res: Response) {
+export async function createObservation(req: AuthenticatedRequest, res: Response) {
   try {
+    const requester = req.authUser!;
     const observation = req.body;
 
     if (!observation || !observation.resourceType) {
@@ -23,12 +25,17 @@ export async function createObservation(req: Request, res: Response) {
       return res.status(400).json({ message: "Patient reference missing from FHIR resource" });
     }
 
+    if (requester.role === "patient" && !idsMatch(requester.id, patientId)) {
+      return res.status(403).json({ message: "Access denied: patient reference mismatch" });
+    }
+
     if (!useMockDb && pool) {
       try {
+        const pgPatientId = normalizePatientIdForQuery(patientId);
         const result = await pool.query(
           `INSERT INTO fhir_observations (patient_id, resource_type, fhir_resource)
-           VALUES ($1, $2, $3) RETURNING *`,
-          [patientId, observation.resourceType, observation]
+           VALUES ($1::uuid, $2, $3::jsonb) RETURNING *`,
+          [pgPatientId, observation.resourceType, JSON.stringify(observation)]
         );
         return res.status(201).json({
           message: "FHIR resource stored successfully",
@@ -58,10 +65,22 @@ export async function createObservation(req: Request, res: Response) {
   }
 }
 
-export async function getObservations(_req: Request, res: Response) {
+export async function getObservations(req: AuthenticatedRequest, res: Response) {
   try {
+    const requester = req.authUser!;
     if (!useMockDb && pool) {
       try {
+        if (requester.role === "patient") {
+          const normalized = normalizePatientIdForQuery(requester.id);
+          const result = await pool.query(
+            `SELECT id, patient_id, resource_type, fhir_resource, created_at
+             FROM fhir_observations
+             WHERE patient_id::text = $1 OR patient_id::text = $2
+             ORDER BY created_at DESC`,
+            [requester.id, normalized]
+          );
+          return res.json(result.rows);
+        }
         const result = await pool.query(
           `SELECT id, patient_id, resource_type, fhir_resource, created_at
            FROM fhir_observations ORDER BY created_at DESC`
@@ -70,6 +89,10 @@ export async function getObservations(_req: Request, res: Response) {
       } catch (err) {
         console.warn("PG observation fetch failed, using mock:", err);
       }
+    }
+
+    if (requester.role === "patient") {
+      return res.json(mockObservations.filter((o) => idsMatch(requester.id, o.patient_id)));
     }
 
     return res.json(mockObservations);

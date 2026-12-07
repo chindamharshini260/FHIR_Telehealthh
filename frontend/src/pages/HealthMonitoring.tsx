@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { ArrowRight, CheckCircle2, Plus, Settings2 } from "lucide-react";
 import { AppShell } from "../layouts/AppShell";
 import { StatusBadge } from "../components/StatusBadge";
+import { useAuth } from "../context/AuthContext";
 import { useToast } from "../context/ToastContext";
 import {
   createAsthmaObservations,
@@ -15,58 +16,50 @@ import {
   createThyroidObservations,
 } from "../services/fhirService";
 import {
+  fetchMyProfile,
+  type PatientConditionRecord,
+  type PatientProfile,
+} from "../services/profileService";
+import {
   getConditionDescription,
   getConditionName,
   getRoleHomeRoute,
 } from "../utils/clinical";
 import { apiFetch } from "../services/api";
 
-type PatientCondition = {
-  id: string;
-  condition: string;
-  created_at: string;
-};
-
 function HealthMonitoring() {
   const navigate = useNavigate();
+  const { user, authLoading } = useAuth();
   const { showToast } = useToast();
+  const patientId = user?.id;
 
-  const loggedInUser = JSON.parse(localStorage.getItem("loggedInUser") || "null");
-  const patientId = loggedInUser?.id;
-
-  const [conditions, setConditions] = useState<PatientCondition[]>([]);
+  const [profile, setProfile] = useState<PatientProfile | null>(null);
+  const [conditions, setConditions] = useState<PatientConditionRecord[]>([]);
   const [readings, setReadings] = useState<Record<string, Record<string, string>>>({});
   const [loadingConditions, setLoadingConditions] = useState(true);
   const [savingCondition, setSavingCondition] = useState("");
 
   useEffect(() => {
-    if (!loggedInUser) {
+    if (authLoading) return;
+    if (!user) {
       navigate("/");
       return;
     }
 
-    const userRole = (loggedInUser.role || "").toLowerCase().trim();
+    const userRole = (user.role || "").toLowerCase().trim();
     if (userRole !== "patient") {
       navigate(getRoleHomeRoute(userRole));
       return;
     }
 
-    fetchConditions();
-  }, [navigate, loggedInUser?.id]);
-
-  const fetchConditions = async () => {
-    try {
-      const response = await apiFetch(`/api/patient-conditions/${patientId}`);
-      const data = await response.json();
-      if (response.ok) {
-        setConditions(data);
-      }
-    } catch (error) {
-      console.error("Condition fetch error:", error);
-    } finally {
-      setLoadingConditions(false);
-    }
-  };
+    fetchMyProfile()
+      .then((bundle) => {
+        setProfile(bundle.profile);
+        setConditions(bundle.conditions || []);
+      })
+      .catch((error) => console.error("Condition fetch error:", error))
+      .finally(() => setLoadingConditions(false));
+  }, [authLoading, user, navigate]);
 
   const updateReading = (condition: string, field: string, value: string) => {
     setReadings((prev) => {
@@ -74,8 +67,10 @@ function HealthMonitoring() {
         ...(prev[condition] || {}),
         [field]: value,
       };
-      // Auto-compute BMI for obesity if weight & height are provided
-      if (condition.toLowerCase() === "obesity" && (field === "weight" || field === "height")) {
+      if (
+        (condition.toLowerCase() === "obesity" || condition === "general") &&
+        (field === "weight" || field === "height")
+      ) {
         const w = Number(field === "weight" ? value : nextCondition.weight);
         const h = Number(field === "height" ? value : nextCondition.height);
         if (w > 0 && h > 0) {
@@ -127,10 +122,14 @@ function HealthMonitoring() {
       if (!reading.weight || !reading.height || !reading.bmi) isValid = false;
     } else if (lower === "thyroid") {
       if (!reading.tsh || !reading.t3 || !reading.t4) isValid = false;
+    } else {
+      // general or other: at least one measurement required
+      const hasAny = Object.values(reading).some((v) => String(v).trim() !== "");
+      if (!hasAny) isValid = false;
     }
 
     if (!isValid) {
-      showToast("Please enter all required measurements before saving.", "error");
+      showToast("Please enter the required measurements before saving.", "error");
       return;
     }
 
@@ -209,6 +208,10 @@ function HealthMonitoring() {
             Number(reading.t4)
           )
         );
+      } else if (reading.systolic && reading.diastolic) {
+        await sendToBackend(
+          createBloodPressureObservation(patientId, Number(reading.systolic), Number(reading.diastolic))
+        );
       }
 
       setReadings((prev) => ({ ...prev, [condition]: {} }));
@@ -244,10 +247,25 @@ function HealthMonitoring() {
     </div>
   );
 
+  const monitoringItems: PatientConditionRecord[] =
+    profile?.has_no_diagnosed_conditions && conditions.length === 0
+      ? [
+          {
+            id: "general-wellness",
+            patient_id: patientId || "",
+            condition: "general",
+            ml_profile: null,
+            source: "patient_reported",
+            verification_status: "patient_reported",
+            created_at: new Date().toISOString(),
+          },
+        ]
+      : conditions;
+
   return (
     <AppShell
       title="Daily Health Monitoring"
-      subtitle="Submit vital signs for your active conditions. Observations are synced using HL7 FHIR R4."
+      subtitle="Submit vital signs for your active health plan. Observations are synced using HL7 FHIR R4."
       action={
         <div className="flex items-center gap-2.5">
           <button
@@ -263,7 +281,7 @@ function HealthMonitoring() {
             className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-4 py-2 text-sm font-semibold text-white hover:bg-[#1D4ED8] whitespace-nowrap"
           >
             <Settings2 className="h-4 w-4" />
-            <span>Manage Conditions</span>
+            <span>Edit Health Profile</span>
           </button>
         </div>
       }
@@ -273,27 +291,27 @@ function HealthMonitoring() {
           <div className="h-64 rounded-xl border border-[#E2E8F0] bg-white animate-pulse" />
           <div className="h-64 rounded-xl border border-[#E2E8F0] bg-white animate-pulse" />
         </div>
-      ) : conditions.length === 0 ? (
+      ) : monitoringItems.length === 0 ? (
         <div className="bg-white rounded-xl border border-[#E2E8F0] p-10 text-center max-w-xl mx-auto">
           <div className="h-12 w-12 rounded-xl bg-[#EFF6FF] text-[#2563EB] flex items-center justify-center mx-auto">
             <Plus className="h-6 w-6" />
           </div>
           <h2 className="mt-4 text-lg font-bold text-[#163B65]">No conditions configured yet</h2>
           <p className="mt-2 text-sm text-[#64748B]">
-            Add at least one monitored condition so you can record daily vital measurements.
+            Update your health profile to choose conditions or general wellness monitoring.
           </p>
           <button
             type="button"
             onClick={() => navigate("/conditions")}
             className="mt-5 rounded-lg bg-[#2563EB] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#1D4ED8]"
           >
-            Select Conditions
+            Update Health Profile
           </button>
         </div>
       ) : (
         <>
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            {conditions.map((item) => {
+            {monitoringItems.map((item) => {
               const condition = item.condition;
               const lower = condition.toLowerCase();
               const isSaving = savingCondition === condition;
@@ -307,13 +325,24 @@ function HealthMonitoring() {
                     <div className="flex items-start justify-between gap-4 pb-4 border-b border-[#E2E8F0]">
                       <div>
                         <h2 className="text-base font-bold text-[#163B65]">
-                          {getConditionName(condition)}
+                          {getConditionName(condition, item.condition_details)}
                         </h2>
                         <p className="mt-0.5 text-xs text-[#64748B]">
                           {getConditionDescription(condition)}
                         </p>
                       </div>
-                      <StatusBadge status="approved" label="Active" />
+                      <StatusBadge
+                        status={
+                          item.verification_status === "doctor_verified" ? "approved" : "pending"
+                        }
+                        label={
+                          condition === "general"
+                            ? "General Wellness"
+                            : item.verification_status === "doctor_verified"
+                            ? "Doctor-Verified"
+                            : "Patient-Reported"
+                        }
+                      />
                     </div>
 
                     <div className="mt-5 grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -400,6 +429,17 @@ function HealthMonitoring() {
                           {renderField(condition, "tsh", "TSH", "mIU/L", "2.5")}
                           {renderField(condition, "t3", "T3", "ng/dL", "120")}
                           {renderField(condition, "t4", "T4", "ug/dL", "8.0")}
+                        </>
+                      )}
+
+                      {(lower === "general" || lower === "other") && (
+                        <>
+                          {renderField(condition, "systolic", "Systolic BP", "mmHg", "120")}
+                          {renderField(condition, "diastolic", "Diastolic BP", "mmHg", "80")}
+                          {renderField(condition, "heartRate", "Heart Rate", "BPM", "72")}
+                          {renderField(condition, "spo2", "SpO2", "%", "98")}
+                          {renderField(condition, "weight", "Weight", "kg", "70")}
+                          {renderField(condition, "height", "Height", "cm", "170")}
                         </>
                       )}
                     </div>

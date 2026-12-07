@@ -3,11 +3,13 @@ import type { FormEvent } from "react";
 import { useNavigate } from "react-router-dom";
 import { ArrowLeft, Eye, EyeOff, Lock, Mail, User } from "lucide-react";
 import { BrandLogo } from "../components/BrandLogo";
+import { useAuth } from "../context/AuthContext";
 import { useToast } from "../context/ToastContext";
 import { apiFetch } from "../services/api";
 
 function Signup() {
   const navigate = useNavigate();
+  const { setSession } = useAuth();
   const { showToast } = useToast();
 
   const [name, setName] = useState("");
@@ -24,6 +26,11 @@ function Signup() {
 
     if (!name.trim() || !email.trim() || !password || !confirmPassword) {
       setErrorMessage("Please fill in all fields.");
+      return;
+    }
+
+    if (password.length < 6) {
+      setErrorMessage("Password must be at least 6 characters.");
       return;
     }
 
@@ -47,8 +54,14 @@ function Signup() {
         return;
       }
 
-      showToast("Patient account created. You can now sign in.", "success");
-      navigate("/login?role=patient");
+      if (data.user) {
+        setSession(data.user, data.token || null, Boolean(data.onboardingCompleted));
+        showToast("Account created. Complete your health profile to personalize your portal.", "success");
+        navigate("/onboarding");
+      } else {
+        showToast("Patient account created. You can now sign in.", "success");
+        navigate("/login?role=patient");
+      }
     } catch (error) {
       console.error(error);
       setErrorMessage("Unable to connect to server.");
@@ -136,7 +149,7 @@ function Signup() {
                 <input
                   id="signup-password"
                   type={showPassword ? "text" : "password"}
-                  placeholder="Create a password"
+                  placeholder="Create a password (min 6 chars)"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   className="w-full rounded-lg border border-[#E2E8F0] bg-white pl-10 pr-11 py-2.5 text-sm text-[#1E293B] focus:outline-none focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/15"

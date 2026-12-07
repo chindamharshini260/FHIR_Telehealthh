@@ -1,21 +1,40 @@
-import type { Request, Response } from "express";
-import { pool, useMockDb } from "../config/db.js";
+import type { Response } from "express";
+import { normalizePatientIdForQuery, pool, useMockDb } from "../config/db.js";
+import type { AuthenticatedRequest } from "../middleware/auth.js";
 import { mockConditions, mockReadings, mockUsers } from "../models/mockStore.js";
 import type { HealthReading } from "../models/types.js";
 
-export async function createReading(req: Request, res: Response) {
+export async function createReading(req: AuthenticatedRequest, res: Response) {
   try {
-    const { patientId, condition, readings } = req.body;
-    if (!patientId || !condition || !readings) {
+    const requester = req.authUser!;
+    const targetPatientId =
+      requester.role === "patient"
+        ? requester.id
+        : String(req.body.patientId || requester.id);
+    const { condition, readings } = req.body;
+
+    if (!targetPatientId || !condition || !readings || typeof readings !== "object") {
       return res.status(400).json({ message: "Patient ID, condition and readings are required" });
+    }
+
+    const cleanReadings: Record<string, string | number> = {};
+    Object.entries(readings).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && String(v).trim() !== "") {
+        cleanReadings[k] = typeof v === "number" ? v : String(v).trim();
+      }
+    });
+
+    if (Object.keys(cleanReadings).length === 0) {
+      return res.status(400).json({ message: "At least one valid vital measurement is required" });
     }
 
     if (!useMockDb && pool) {
       try {
+        const pgPatientId = normalizePatientIdForQuery(targetPatientId);
         const result = await pool.query(
           `INSERT INTO health_readings (patient_id, condition, readings)
-           VALUES ($1, $2, $3) RETURNING *`,
-          [patientId, condition, readings]
+           VALUES ($1::uuid, $2, $3::jsonb) RETURNING *`,
+          [pgPatientId, condition, JSON.stringify(cleanReadings)]
         );
         return res.status(201).json({
           message: "Health reading saved successfully",
@@ -28,9 +47,9 @@ export async function createReading(req: Request, res: Response) {
 
     const newReading: HealthReading = {
       id: `reading-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-      patient_id: patientId,
+      patient_id: targetPatientId,
       condition,
-      readings,
+      readings: cleanReadings,
       recorded_at: new Date().toISOString(),
     };
     mockReadings.unshift(newReading);
@@ -45,15 +64,18 @@ export async function createReading(req: Request, res: Response) {
   }
 }
 
-export async function getPatientReadings(req: Request, res: Response) {
+export async function getPatientReadings(req: AuthenticatedRequest, res: Response) {
   try {
     const { patientId } = req.params;
 
     if (!useMockDb && pool) {
       try {
+        const normalized = normalizePatientIdForQuery(patientId);
         const result = await pool.query(
-          "SELECT * FROM health_readings WHERE patient_id = $1 ORDER BY recorded_at DESC",
-          [patientId]
+          `SELECT * FROM health_readings
+           WHERE patient_id::text = $1 OR patient_id::text = $2
+           ORDER BY recorded_at DESC`,
+          [patientId, normalized]
         );
         return res.json(result.rows);
       } catch (err) {
@@ -69,7 +91,7 @@ export async function getPatientReadings(req: Request, res: Response) {
   }
 }
 
-export async function getDoctorReadings(_req: Request, res: Response) {
+export async function getDoctorReadings(_req: AuthenticatedRequest, res: Response) {
   try {
     if (!useMockDb && pool) {
       try {

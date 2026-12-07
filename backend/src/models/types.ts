@@ -1,5 +1,7 @@
 export type UserRole = "patient" | "doctor" | "admin" | "lab_technician";
 
+export type ConditionVerificationStatus = "patient_reported" | "doctor_verified";
+
 export interface User {
   id: string;
   name: string;
@@ -7,6 +9,23 @@ export interface User {
   password_hash: string;
   role: UserRole;
   created_at: string;
+}
+
+export interface PatientDemographics {
+  age?: number | null;
+  biological_sex?: "Male" | "Female" | "Other" | "";
+  smoking_history?: "never" | "former" | "current" | "No Info" | "";
+  height_cm?: number | null;
+  weight_kg?: number | null;
+}
+
+export interface PatientProfile {
+  patient_id: string;
+  onboarding_completed: boolean;
+  has_no_diagnosed_conditions: boolean;
+  demographics: PatientDemographics;
+  general_notes: string | null;
+  updated_at: string;
 }
 
 export interface FHIRObservation {
@@ -22,6 +41,12 @@ export interface PatientCondition {
   patient_id: string;
   condition: string;
   ml_profile: any;
+  source: ConditionVerificationStatus;
+  verification_status: ConditionVerificationStatus;
+  condition_details?: Record<string, any> | null;
+  diagnosed_notes?: string | null;
+  verified_by?: string | null;
+  verified_at?: string | null;
   created_at: string;
 }
 
@@ -31,6 +56,19 @@ export interface HealthReading {
   condition: string;
   readings: any;
   recorded_at: string;
+}
+
+export interface MLPredictionRecord {
+  id: string;
+  patient_id: string;
+  condition: string;
+  model_name: string;
+  inputs: Record<string, any>;
+  prediction: number;
+  probability: number;
+  risk: string;
+  message: string | null;
+  created_at: string;
 }
 
 export interface Appointment {

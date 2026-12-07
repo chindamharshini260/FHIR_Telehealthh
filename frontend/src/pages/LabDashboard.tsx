@@ -4,6 +4,7 @@ import { useNavigate } from "react-router-dom";
 import { Download, FileUp, FlaskConical, Play, Search, X } from "lucide-react";
 import { AppShell } from "../layouts/AppShell";
 import { StatusBadge } from "../components/StatusBadge";
+import { useAuth } from "../context/AuthContext";
 import { useToast } from "../context/ToastContext";
 import { getRoleHomeRoute } from "../utils/clinical";
 import { apiFetch } from "../services/api";
@@ -29,9 +30,8 @@ type LabReport = {
 
 function LabDashboard() {
   const navigate = useNavigate();
+  const { user, onboardingCompleted, authLoading } = useAuth();
   const { showToast } = useToast();
-
-  const loggedInUser = JSON.parse(localStorage.getItem("loggedInUser") || "null");
 
   const [reports, setReports] = useState<LabReport[]>([]);
   const [loading, setLoading] = useState(true);
@@ -48,18 +48,19 @@ function LabDashboard() {
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
-    if (!loggedInUser) {
+    if (authLoading) return;
+    if (!user) {
       navigate("/");
       return;
     }
-    const role = (loggedInUser.role || "").toLowerCase().trim();
+    const role = (user.role || "").toLowerCase().trim();
     if (role !== "lab_technician" && role !== "lab") {
-      navigate(getRoleHomeRoute(role));
+      navigate(getRoleHomeRoute(role, onboardingCompleted));
       return;
     }
 
     fetchReports();
-  }, [navigate, loggedInUser?.id]);
+  }, [authLoading, navigate, onboardingCompleted, user]);
 
   const fetchReports = async () => {
     try {

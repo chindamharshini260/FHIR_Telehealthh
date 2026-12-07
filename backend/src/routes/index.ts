@@ -7,12 +7,14 @@ import conditionsRoutes from "./conditionsRoutes.js";
 import fhirRoutes from "./fhirRoutes.js";
 import labReportsRoutes from "./labReportsRoutes.js";
 import mlRoutes from "./mlRoutes.js";
+import profileRoutes from "./profileRoutes.js";
 import readingsRoutes from "./readingsRoutes.js";
 
 const apiRouter = Router();
 
 apiRouter.use(adminRoutes);
 apiRouter.use(authRoutes);
+apiRouter.use(profileRoutes);
 apiRouter.use(fhirRoutes);
 apiRouter.use(readingsRoutes);
 apiRouter.use(appointmentsRoutes);

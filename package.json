@@ -4,22 +4,25 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
-    "build": "vite build",
-    "preview": "vite preview",
+    "build": "vite build --config frontend/vite.config.ts",
+    "preview": "vite preview --config frontend/vite.config.ts",
     "start": "tsx server.ts",
-    "lint": "tsc --noEmit"
+    "lint": "npm --prefix frontend run lint && npm --prefix backend run lint"
   },
   "dependencies": {
+    "@tailwindcss/vite": "^4.3.5",
     "axios": "^1.20.0",
     "bcryptjs": "^3.0.2",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
+    "lucide-react": "^1.88.0",
     "pg": "^8.13.1",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "react-router-dom": "^7.1.5",
-    "recharts": "^2.15.0"
+    "recharts": "^2.15.0",
+    "tailwindcss": "^4.3.5"
   },
   "devDependencies": {
     "@types/bcryptjs": "^2.4.6",
@@ -35,4 +38,3 @@
     "vite": "^6.1.0"
   }
 }
-

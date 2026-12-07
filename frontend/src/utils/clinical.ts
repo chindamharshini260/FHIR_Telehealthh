@@ -1,3 +1,5 @@
+import type { PatientDemographics } from "../services/profileService";
+
 export type RiskLevel = "Low" | "Moderate" | "High" | "Monitoring";
 
 export const CONDITION_META: Record<
@@ -44,6 +46,16 @@ export const CONDITION_META: Record<
     description: "TSH, T3 & T4 hormone panel",
     summary: "Monitor thyroid hormone balance.",
   },
+  other: {
+    name: "Other Condition",
+    description: "Custom condition tracking & vitals",
+    summary: "Track general vitals and personal condition notes.",
+  },
+  general: {
+    name: "General Wellness",
+    description: "Blood pressure, heart rate, SpO2 & BMI",
+    summary: "Routine preventive health tracking without a diagnosed condition.",
+  },
 };
 
 export const VITAL_LABELS: Record<string, string> = {
@@ -86,8 +98,14 @@ export const VITAL_UNITS: Record<string, string> = {
   smoking_history: "",
 };
 
-export function getConditionName(condition: string): string {
+export function getConditionName(
+  condition: string,
+  details?: Record<string, any> | null
+): string {
   const key = condition.toLowerCase().trim();
+  if (key === "other" && details?.custom_name) {
+    return String(details.custom_name);
+  }
   return CONDITION_META[key]?.name || condition;
 }
 
@@ -117,7 +135,7 @@ export function evaluateRecordRisk(
   const condition = conditionRaw.toLowerCase().trim();
   const r = readings || {};
 
-  if (condition === "hypertension") {
+  if (condition === "hypertension" || condition === "general") {
     const sys = Number(r.systolic);
     const dia = Number(r.diastolic);
     if (sys >= 140 || dia >= 90) return "High";
@@ -198,6 +216,8 @@ export function getPatientFriendlyRecommendations(
   } else if (risk === "Moderate") {
     base.push("One or more readings are mildly elevated. Re-check your vitals after 15 minutes of quiet rest.");
     base.push("Keep logging daily measurements so your care team can monitor your trend.");
+  } else if (risk === "Monitoring") {
+    base.push("Add your first health reading to establish a personal monitoring baseline.");
   } else {
     base.push("Your recent measurements are within expected clinical targets. Keep up your daily tracking routine.");
   }
@@ -215,10 +235,181 @@ export function getPatientFriendlyRecommendations(
   return base;
 }
 
-export function getRoleHomeRoute(role: string | undefined): string {
+export function getRoleHomeRoute(
+  role: string | undefined,
+  onboardingCompleted = true
+): string {
   const normalized = (role || "").toLowerCase().trim();
   if (normalized === "doctor") return "/doctor";
   if (normalized === "admin") return "/admin";
   if (normalized === "lab_technician" || normalized === "lab") return "/lab";
-  return "/dashboard";
+  return onboardingCompleted ? "/dashboard" : "/onboarding";
+}
+
+export interface MlReadinessCheck {
+  ready: boolean;
+  missing: string[];
+  payload?: Record<string, any>;
+}
+
+function computeBmi(
+  weightKg?: number | string | null,
+  heightCm?: number | string | null,
+  explicitBmi?: number | string | null
+): number | null {
+  if (explicitBmi !== undefined && explicitBmi !== null && explicitBmi !== "" && Number(explicitBmi) > 0) {
+    return Number(Number(explicitBmi).toFixed(1));
+  }
+  const w = Number(weightKg);
+  const h = Number(heightCm);
+  if (w > 0 && h > 0) {
+    const hm = h / 100;
+    return Number((w / (hm * hm)).toFixed(1));
+  }
+  return null;
+}
+
+export function checkDiabetesMlReadiness(
+  patientId: string,
+  demographics: PatientDemographics | undefined,
+  readings: Array<{ condition: string; readings: Record<string, any> }>,
+  conditions: string[]
+): MlReadinessCheck {
+  const latestWithGlucose = readings.find((r) => r.readings?.glucose !== undefined && r.readings?.glucose !== "");
+  const latestWithHba1c = readings.find((r) => r.readings?.hba1c !== undefined && r.readings?.hba1c !== "");
+  const latestWithWeight = readings.find((r) => r.readings?.weight !== undefined && r.readings?.weight !== "");
+  const latestWithHeight = readings.find((r) => r.readings?.height !== undefined && r.readings?.height !== "");
+  const latestWithBmi = readings.find((r) => r.readings?.bmi !== undefined && r.readings?.bmi !== "");
+  const latestWithBp = readings.find((r) => r.readings?.systolic !== undefined && r.readings?.systolic !== "");
+  const latestWithSmoking = readings.find((r) => r.readings?.smoking_history);
+
+  const age = demographics?.age;
+  const sex = demographics?.biological_sex;
+  const bmi = computeBmi(
+    latestWithWeight?.readings?.weight ?? demographics?.weight_kg,
+    latestWithHeight?.readings?.height ?? demographics?.height_cm,
+    latestWithBmi?.readings?.bmi
+  );
+  const glucose = latestWithGlucose?.readings?.glucose;
+  const hba1c = latestWithHba1c?.readings?.hba1c;
+
+  const missing: string[] = [];
+  if (!age || Number(age) <= 0) missing.push("Age (in Health Profile)");
+  if (!sex || (sex !== "Male" && sex !== "Female")) missing.push("Biological Sex (Male/Female)");
+  if (!glucose) missing.push("Blood Glucose reading (mg/dL)");
+  if (!hba1c) missing.push("HbA1c reading (%)");
+  if (!bmi) missing.push("Height & Weight or BMI");
+
+  if (missing.length > 0) {
+    return { ready: false, missing };
+  }
+
+  const lowerConds = conditions.map((c) => c.toLowerCase());
+  const hasHypertension =
+    lowerConds.includes("hypertension") || Number(latestWithBp?.readings?.systolic || 0) >= 140 ? 1 : 0;
+  const hasHeartDisease = lowerConds.includes("heart_disease") ? 1 : 0;
+
+  return {
+    ready: true,
+    missing: [],
+    payload: {
+      patientId,
+      gender: sex,
+      age: Number(age),
+      hypertension: hasHypertension,
+      heart_disease: hasHeartDisease,
+      smoking_history:
+        latestWithSmoking?.readings?.smoking_history ||
+        demographics?.smoking_history ||
+        "No Info",
+      bmi,
+      HbA1c_level: Number(hba1c),
+      blood_glucose_level: Number(glucose),
+    },
+  };
+}
+
+export function checkHypertensionMlReadiness(
+  patientId: string,
+  demographics: PatientDemographics | undefined,
+  readings: Array<{ condition: string; readings: Record<string, any> }>,
+  mlProfile: Record<string, any> | null | undefined,
+  conditions: string[]
+): MlReadinessCheck {
+  const latestBp = readings.find(
+    (r) =>
+      r.readings?.systolic !== undefined &&
+      r.readings?.systolic !== "" &&
+      r.readings?.diastolic !== undefined &&
+      r.readings?.diastolic !== ""
+  );
+  const latestHr = readings.find((r) => r.readings?.heartRate !== undefined && r.readings?.heartRate !== "");
+  const latestGlucose = readings.find((r) => r.readings?.glucose !== undefined && r.readings?.glucose !== "");
+  const latestBmiRec = readings.find((r) => r.readings?.bmi !== undefined && r.readings?.bmi !== "");
+
+  const age = mlProfile?.age ?? demographics?.age;
+  const male =
+    mlProfile?.male !== undefined && mlProfile?.male !== ""
+      ? Number(mlProfile.male)
+      : demographics?.biological_sex === "Male"
+      ? 1
+      : demographics?.biological_sex === "Female"
+      ? 0
+      : null;
+
+  const bmi = computeBmi(
+    demographics?.weight_kg,
+    demographics?.height_cm,
+    mlProfile?.BMI ?? latestBmiRec?.readings?.bmi
+  );
+  const sysBP = latestBp?.readings?.systolic;
+  const diaBP = latestBp?.readings?.diastolic;
+  const heartRate = latestHr?.readings?.heartRate;
+  const totChol = mlProfile?.totChol;
+  const glucose = mlProfile?.glucose ?? latestGlucose?.readings?.glucose;
+
+  const missing: string[] = [];
+  if (!sysBP || !diaBP) missing.push("Systolic & Diastolic Blood Pressure reading");
+  if (!heartRate) missing.push("Heart Rate reading (BPM)");
+  if (!age) missing.push("Age (in Health Profile)");
+  if (male === null) missing.push("Biological Sex (Male/Female)");
+  if (!bmi) missing.push("Height & Weight or BMI");
+  if (totChol === undefined || totChol === null || totChol === "") {
+    missing.push("Total Cholesterol baseline (in Hypertension Profile)");
+  }
+  if (glucose === undefined || glucose === null || glucose === "") {
+    missing.push("Baseline or latest Blood Glucose (mg/dL)");
+  }
+
+  if (missing.length > 0) {
+    return { ready: false, missing };
+  }
+
+  const lowerConds = conditions.map((c) => c.toLowerCase());
+  const currentSmoker =
+    mlProfile?.currentSmoker !== undefined
+      ? Number(mlProfile.currentSmoker)
+      : demographics?.smoking_history === "current"
+      ? 1
+      : 0;
+
+  return {
+    ready: true,
+    missing: [],
+    payload: {
+      patientId,
+      male,
+      age: Number(age),
+      currentSmoker,
+      cigsPerDay: Number(mlProfile?.cigsPerDay ?? (currentSmoker === 1 ? 5 : 0)),
+      BPMeds: Number(mlProfile?.BPMeds ?? 0),
+      diabetes: Number(mlProfile?.diabetes ?? (lowerConds.includes("diabetes") ? 1 : 0)),
+      totChol: Number(totChol),
+      sysBP: Number(sysBP),
+      diaBP: Number(diaBP),
+      BMI: bmi,
+      heartRate: Number(heartRate),
+      glucose: Number(glucose),
+    },
+  };
 }
