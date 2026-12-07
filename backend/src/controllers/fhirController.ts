@@ -21,11 +21,34 @@ export async function createObservation(req: AuthenticatedRequest, res: Response
     }
 
     let patientId: string | null = null;
-    if (observation.resourceType === "Observation" || observation.resourceType === "Condition") {
-      patientId = observation.subject?.reference?.replace("Patient/", "") || null;
+    if (observation.resourceType === "Patient") {
+      patientId = observation.id ? String(observation.id).replace(/^Patient\//, "") : null;
     } else if (observation.resourceType === "Bundle") {
-      const first = observation.entry?.[0]?.resource;
-      patientId = first?.subject?.reference?.replace("Patient/", "") || null;
+      const entries = Array.isArray(observation.entry) ? observation.entry : [];
+      for (const entry of entries) {
+        const resObj = entry?.resource;
+        if (!resObj) continue;
+        if (resObj.resourceType === "Patient" && resObj.id) {
+          patientId = String(resObj.id).replace(/^Patient\//, "");
+          break;
+        }
+        const ref = resObj.subject?.reference || resObj.patient?.reference;
+        if (typeof ref === "string" && ref.trim()) {
+          patientId = ref.replace(/^Patient\//, "");
+          break;
+        }
+      }
+    } else if (
+      observation.resourceType === "Observation" ||
+      observation.resourceType === "Condition" ||
+      observation.resourceType === "DiagnosticReport" ||
+      observation.resourceType === "MedicationRequest"
+    ) {
+      const ref = observation.subject?.reference || observation.patient?.reference;
+      patientId = typeof ref === "string" && ref.trim() ? ref.replace(/^Patient\//, "") : null;
+    } else {
+      const ref = observation.subject?.reference || observation.patient?.reference;
+      patientId = typeof ref === "string" && ref.trim() ? ref.replace(/^Patient\//, "") : null;
     }
 
     if (!patientId) {
