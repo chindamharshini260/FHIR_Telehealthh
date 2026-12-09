@@ -5,6 +5,7 @@ import {
   copdPrediction,
   diabetesPrediction,
   evaluateRiskEndpoint,
+  getMlModelsMetadata,
   getMlPredictionHistory,
   heartDiseasePrediction,
   hypertensionPrediction,
@@ -15,6 +16,7 @@ import { requireAuth, requirePatientAccess } from "../middleware/auth.js";
 
 const router = Router();
 
+router.get("/ml/models", requireAuth, getMlModelsMetadata);
 router.post("/ml/heart-disease", requireAuth, requirePatientAccess("body", "patientId"), heartDiseasePrediction);
 router.post("/ml/hypertension", requireAuth, requirePatientAccess("body", "patientId"), hypertensionPrediction);
 router.post("/ml/diabetes", requireAuth, requirePatientAccess("body", "patientId"), diabetesPrediction);

@@ -84,10 +84,26 @@ export async function createReading(req: AuthenticatedRequest, res: Response) {
     }
 
     const demographics = loadPatientDemographics(targetPatientId);
+    const condRow = db
+      .prepare(
+        `SELECT ml_profile, condition_details FROM patient_conditions
+         WHERE patient_id = ? AND LOWER(condition) = LOWER(?) LIMIT 1`
+      )
+      .get(targetPatientId, String(condition)) as
+      | { ml_profile?: string; condition_details?: string }
+      | undefined;
+    const mlProfile = condRow
+      ? {
+          ...parseJsonColumn<Record<string, any>>(condRow.condition_details, {}),
+          ...parseJsonColumn<Record<string, any>>(condRow.ml_profile, {}),
+        }
+      : {};
+
     const evaluated = await evaluateHealthReading(
       String(condition),
       cleanReadings,
-      demographics
+      demographics,
+      mlProfile
     );
 
     const id = `reading-${crypto.randomUUID().slice(0, 8)}`;

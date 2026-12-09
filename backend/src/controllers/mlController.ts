@@ -12,10 +12,48 @@ import {
   evaluateHealthReading,
   evaluateObesityLocal,
   evaluateThyroidLocal,
+  fetchPythonMlMetadata,
   predictDiabetesLocal,
   predictHeartDiseaseLocal,
   predictHypertensionLocal,
 } from "../services/mlService.js";
+
+function loadPatientMlContext(patientId: string | null, conditionKey?: string): {
+  demographics: Record<string, any>;
+  mlProfile: Record<string, any>;
+} {
+  if (!patientId) return { demographics: {}, mlProfile: {} };
+  const db = getDb();
+  const norm = normalizePatientIdForQuery(patientId);
+  const profRow = db
+    .prepare("SELECT demographics FROM patient_profiles WHERE patient_id = ? OR patient_id = ? LIMIT 1")
+    .get(patientId, norm) as { demographics?: string } | undefined;
+  const demographics = profRow?.demographics ? parseJsonColumn<Record<string, any>>(profRow.demographics, {}) : {};
+
+  let mlProfile: Record<string, any> = {};
+  if (conditionKey) {
+    const condRow = db
+      .prepare(
+        `SELECT ml_profile, condition_details FROM patient_conditions
+         WHERE (patient_id = ? OR patient_id = ?) AND LOWER(condition) = LOWER(?) LIMIT 1`
+      )
+      .get(patientId, norm, conditionKey) as { ml_profile?: string; condition_details?: string } | undefined;
+    if (condRow) {
+      mlProfile = {
+        ...parseJsonColumn<Record<string, any>>(condRow.condition_details, {}),
+        ...parseJsonColumn<Record<string, any>>(condRow.ml_profile, {}),
+      };
+    }
+  }
+  const allConds = db
+    .prepare("SELECT LOWER(condition) AS cond FROM patient_conditions WHERE patient_id = ? OR patient_id = ?")
+    .all(patientId, norm) as Array<{ cond: string }>;
+  const condSet = new Set(allConds.map((c) => c.cond));
+  if (condSet.has("diabetes") && mlProfile.diab === undefined) mlProfile.diab = 1;
+  if (condSet.has("hypertension") && mlProfile.hypertension === undefined) mlProfile.hypertension = 1;
+
+  return { demographics, mlProfile };
+}
 
 function hydratePredictionRow(row: any): MLPredictionRecord {
   return {
@@ -308,10 +346,16 @@ function makeClinicalConditionHandler(
       }
 
       const featurePayload = stripPatientId(req.body || {});
+      const { demographics, mlProfile } = loadPatientMlContext(patientId, conditionKey);
+      const pythonPayload = {
+        ...featurePayload,
+        demographics,
+        mlProfile,
+      };
       const prediction = await callPythonMlWithFallback(
         endpoint,
-        featurePayload,
-        () => localFn(featurePayload)
+        pythonPayload,
+        () => localFn({ ...demographics, ...mlProfile, ...featurePayload })
       );
 
       if (prediction.risk === "Incomplete") {
@@ -325,7 +369,7 @@ function makeClinicalConditionHandler(
       const savedRecord = persistPrediction(
         patientId,
         conditionKey,
-        modelName,
+        prediction.model ? `${modelName} (${prediction.model})` : modelName,
         featurePayload,
         prediction
       );
@@ -351,31 +395,31 @@ function makeClinicalConditionHandler(
 
 export const copdPrediction = makeClinicalConditionHandler(
   "COPD",
-  "COPD GOLD Clinical Engine",
+  "COPD GOLD Hybrid ML Engine",
   "/predict/copd",
   evaluateCopdLocal
 );
 export const asthmaPrediction = makeClinicalConditionHandler(
   "asthma",
-  "Asthma GINA Clinical Engine",
+  "Asthma GINA Hybrid ML Engine",
   "/predict/asthma",
   evaluateAsthmaLocal
 );
 export const ckdPrediction = makeClinicalConditionHandler(
   "CKD",
-  "CKD KDIGO Staging Engine",
+  "CKD KDIGO Hybrid ML Engine",
   "/predict/ckd",
   evaluateCkdLocal
 );
 export const obesityPrediction = makeClinicalConditionHandler(
   "obesity",
-  "Obesity WHO BMI Engine",
+  "Obesity WHO Hybrid ML Engine",
   "/predict/obesity",
   evaluateObesityLocal
 );
 export const thyroidPrediction = makeClinicalConditionHandler(
   "thyroid",
-  "Thyroid ATA Clinical Engine",
+  "Thyroid ATA Hybrid ML Engine",
   "/predict/thyroid",
   evaluateThyroidLocal
 );
@@ -391,22 +435,14 @@ export async function evaluateRiskEndpoint(req: AuthenticatedRequest, res: Respo
     }
 
     const { condition = "general", readings = {}, demographics: reqDemo, save = false } = req.body || {};
-    let demographics = reqDemo;
-    if (!demographics && patientId) {
-      const db = getDb();
-      const normPatient = normalizePatientIdForQuery(patientId);
-      const profRow = db
-        .prepare("SELECT demographics FROM patient_profiles WHERE patient_id = ? OR patient_id = ? LIMIT 1")
-        .get(patientId, normPatient) as { demographics?: string } | undefined;
-      if (profRow?.demographics) {
-        demographics = parseJsonColumn(profRow.demographics, {});
-      }
-    }
+    const ctx = loadPatientMlContext(patientId, String(condition));
+    const demographics = reqDemo || ctx.demographics;
 
     const evaluation = await evaluateHealthReading(
       String(condition),
       readings,
-      demographics || {}
+      demographics || {},
+      ctx.mlProfile || {}
     );
 
     const savedRecord =
@@ -414,7 +450,9 @@ export async function evaluateRiskEndpoint(req: AuthenticatedRequest, res: Respo
         ? persistPrediction(
             patientId,
             String(condition),
-            `${String(condition)} Clinical Evaluation`,
+            evaluation.model
+              ? `${String(condition)} (${evaluation.model})`
+              : `${String(condition)} Clinical Evaluation`,
             readings,
             evaluation
           )
@@ -456,5 +494,18 @@ export async function getMlPredictionHistory(req: AuthenticatedRequest, res: Res
   } catch (error) {
     console.error("ML history fetch error:", error);
     return res.status(500).json({ message: "Failed to fetch ML prediction history" });
+  }
+}
+
+export async function getMlModelsMetadata(_req: AuthenticatedRequest, res: Response) {
+  try {
+    const meta = await fetchPythonMlMetadata();
+    if (!meta) {
+      return res.status(404).json({ message: "ML model metadata unavailable" });
+    }
+    return res.json(meta);
+  } catch (error) {
+    console.error("ML models metadata error:", error);
+    return res.status(500).json({ message: "Failed to fetch ML models metadata" });
   }
 }

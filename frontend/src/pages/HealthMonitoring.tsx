@@ -216,10 +216,15 @@ function HealthMonitoring() {
 
       setReadings((prev) => ({ ...prev, [condition]: {} }));
       const riskLevel = data?.reading?.risk_level;
+      const evalStage = data?.evaluation?.guideline_stage ? ` · ${data.evaluation.guideline_stage}` : "";
+      const mlProb =
+        data?.evaluation?.ml_probability !== null && data?.evaluation?.ml_probability !== undefined
+          ? ` · ML: ${data.evaluation.ml_probability}%`
+          : "";
       const riskSuffix = riskLevel
         ? riskLevel === "Incomplete"
           ? " (Status: Incomplete measurements)"
-          : ` (Risk: ${riskLevel})`
+          : ` (Risk: ${riskLevel}${mlProb}${evalStage})`
         : "";
       showToast(
         `${getConditionName(condition)} reading saved & synced to FHIR.${riskSuffix}`,
@@ -397,6 +402,42 @@ function HealthMonitoring() {
                           {renderField(condition, "spo2", "SpO2", "%", "97")}
                           {renderField(condition, "respiratoryRate", "Respiratory Rate", "breaths/min", "18")}
                           {renderField(condition, "heartRate", "Heart Rate", "BPM", "72")}
+                          <details className="sm:col-span-2 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-3">
+                            <summary className="cursor-pointer text-xs font-semibold text-[#163B65]">
+                              Optional Spirometry &amp; Symptoms (Unlocks GOLD Hybrid ML Scoring)
+                            </summary>
+                            <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                              {renderField(condition, "fev1_l", "FEV1", "L", "2.6")}
+                              {renderField(condition, "fvc_l", "FVC", "L", "3.4")}
+                              <div>
+                                <label className="block text-xs font-semibold text-[#1E293B] mb-1">Wheezing?</label>
+                                <select
+                                  value={getReading(condition, "wheezing")}
+                                  onChange={(e) => updateReading(condition, "wheezing", e.target.value)}
+                                  className="w-full rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-sm"
+                                >
+                                  <option value="">Not specified</option>
+                                  <option value="0">No</option>
+                                  <option value="1">Yes</option>
+                                </select>
+                              </div>
+                              <div>
+                                <label className="block text-xs font-semibold text-[#1E293B] mb-1">Frequent Cough / Phlegm?</label>
+                                <select
+                                  value={getReading(condition, "cough")}
+                                  onChange={(e) => {
+                                    updateReading(condition, "cough", e.target.value);
+                                    updateReading(condition, "phlegm", e.target.value);
+                                  }}
+                                  className="w-full rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-sm"
+                                >
+                                  <option value="">Not specified</option>
+                                  <option value="0">No</option>
+                                  <option value="1">Yes</option>
+                                </select>
+                              </div>
+                            </div>
+                          </details>
                         </>
                       )}
 
@@ -414,6 +455,39 @@ function HealthMonitoring() {
                           {renderField(condition, "spo2", "SpO2", "%", "97")}
                           {renderField(condition, "respiratoryRate", "Respiratory Rate", "breaths/min", "18")}
                           {renderField(condition, "peakFlow", "Peak Flow", "L/min", "400")}
+                          <details className="sm:col-span-2 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-3">
+                            <summary className="cursor-pointer text-xs font-semibold text-[#163B65]">
+                              Optional Spirometry &amp; Control Symptoms (For GINA ML Refinement)
+                            </summary>
+                            <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                              {renderField(condition, "fev1_l", "FEV1", "L", "2.9")}
+                              {renderField(condition, "fvc_l", "FVC", "L", "3.6")}
+                              <div>
+                                <label className="block text-xs font-semibold text-[#1E293B] mb-1">Wheezing?</label>
+                                <select
+                                  value={getReading(condition, "wheezing")}
+                                  onChange={(e) => updateReading(condition, "wheezing", e.target.value)}
+                                  className="w-full rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-sm"
+                                >
+                                  <option value="">Not specified</option>
+                                  <option value="0">No</option>
+                                  <option value="1">Yes</option>
+                                </select>
+                              </div>
+                              <div>
+                                <label className="block text-xs font-semibold text-[#1E293B] mb-1">Night Cough?</label>
+                                <select
+                                  value={getReading(condition, "night_cough")}
+                                  onChange={(e) => updateReading(condition, "night_cough", e.target.value)}
+                                  className="w-full rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-sm"
+                                >
+                                  <option value="">Not specified</option>
+                                  <option value="0">No</option>
+                                  <option value="1">Yes</option>
+                                </select>
+                              </div>
+                            </div>
+                          </details>
                         </>
                       )}
 
@@ -422,6 +496,17 @@ function HealthMonitoring() {
                           {renderField(condition, "creatinine", "Creatinine", "mg/dL", "1.0")}
                           {renderField(condition, "egfr", "eGFR", "mL/min", "90")}
                           {renderField(condition, "systolic", "Systolic BP", "mmHg", "120")}
+                          {renderField(condition, "diastolic", "Diastolic BP", "mmHg", "80")}
+                          <details className="sm:col-span-2 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-3">
+                            <summary className="cursor-pointer text-xs font-semibold text-[#163B65]">
+                              Optional KDIGO Renal Panel (BUN, uACR, Albumin)
+                            </summary>
+                            <div className="mt-3 grid grid-cols-1 sm:grid-cols-3 gap-3">
+                              {renderField(condition, "blood_urea_nitrogen", "BUN", "mg/dL", "14")}
+                              {renderField(condition, "acr", "Urine ACR", "mg/g", "12")}
+                              {renderField(condition, "albumin_serum", "Albumin", "g/dL", "4.3")}
+                            </div>
+                          </details>
                         </>
                       )}
 

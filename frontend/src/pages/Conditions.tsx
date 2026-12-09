@@ -49,6 +49,18 @@ function Conditions() {
   });
   const [savingHypBaseline, setSavingHypBaseline] = useState(false);
 
+  // Obesity lifestyle ML baseline editor (optional)
+  const [obesityProfile, setObesityProfile] = useState({
+    family_history_with_overweight: "",
+    FAVC: "",
+    FCVC: "",
+    FAF: "",
+    CH2O: "",
+    CALC: "",
+    MTRANS: "",
+  });
+  const [savingObBaseline, setSavingObBaseline] = useState(false);
+
   useEffect(() => {
     if (authLoading) return;
     if (!user) {
@@ -93,6 +105,21 @@ function Conditions() {
             totChol: mp.totChol !== undefined ? String(mp.totChol) : "",
             BMI: mp.BMI !== undefined ? String(mp.BMI) : "",
             glucose: mp.glucose !== undefined ? String(mp.glucose) : "",
+          });
+        }
+        if (c.condition.toLowerCase() === "obesity" && c.ml_profile) {
+          const mp = c.ml_profile;
+          setObesityProfile({
+            family_history_with_overweight:
+              mp.family_history_with_overweight !== undefined
+                ? String(mp.family_history_with_overweight)
+                : "",
+            FAVC: mp.FAVC !== undefined ? String(mp.FAVC) : "",
+            FCVC: mp.FCVC !== undefined ? String(mp.FCVC) : "",
+            FAF: mp.FAF !== undefined ? String(mp.FAF) : "",
+            CH2O: mp.CH2O !== undefined ? String(mp.CH2O) : "",
+            CALC: mp.CALC !== undefined ? String(mp.CALC) : "",
+            MTRANS: mp.MTRANS !== undefined ? String(mp.MTRANS) : "",
           });
         }
       });
@@ -215,6 +242,48 @@ function Conditions() {
       showToast("Unable to save hypertension baseline.", "error");
     } finally {
       setSavingHypBaseline(false);
+    }
+  };
+
+  const saveObesityBaseline = async () => {
+    if (!user) return;
+    const filledFields: Record<string, any> = {};
+    if (obesityProfile.family_history_with_overweight)
+      filledFields.family_history_with_overweight = obesityProfile.family_history_with_overweight;
+    if (obesityProfile.FAVC) filledFields.FAVC = obesityProfile.FAVC;
+    if (obesityProfile.FCVC !== "") filledFields.FCVC = Number(obesityProfile.FCVC);
+    if (obesityProfile.FAF !== "") filledFields.FAF = Number(obesityProfile.FAF);
+    if (obesityProfile.CH2O !== "") filledFields.CH2O = Number(obesityProfile.CH2O);
+    if (obesityProfile.CALC) filledFields.CALC = obesityProfile.CALC;
+    if (obesityProfile.MTRANS) filledFields.MTRANS = obesityProfile.MTRANS;
+
+    if (Object.keys(filledFields).length < 2) {
+      showToast("Fill in at least 2 lifestyle fields to enable Obesity ML behavioral scoring.", "error");
+      return;
+    }
+
+    setSavingObBaseline(true);
+    try {
+      const res = await apiFetch("/api/patient-conditions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          patientId: user.id,
+          condition: "obesity",
+          mlProfile: filledFields,
+        }),
+      });
+      if (!res.ok) {
+        const d = await parseJsonResponse(res);
+        showToast(d.message || "Failed to update obesity lifestyle baseline", "error");
+        return;
+      }
+      await loadProfile();
+      showToast("Obesity lifestyle profile saved for hybrid ML + WHO BMI scoring.", "success");
+    } catch {
+      showToast("Unable to save obesity lifestyle baseline.", "error");
+    } finally {
+      setSavingObBaseline(false);
     }
   };
 
@@ -441,6 +510,136 @@ function Conditions() {
               className="rounded-lg bg-[#0D9488] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0F766E] disabled:opacity-60"
             >
               {savingHypBaseline ? "Saving Baseline..." : "Save Hypertension ML Baseline"}
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* Optional Obesity Lifestyle ML Baseline Panel */}
+      {selectedConditions.some((c) => c.toLowerCase() === "obesity") && (
+        <section className="mt-6 bg-white rounded-xl border border-[#BFDBFE] p-6">
+          <div className="mb-4">
+            <h2 className="text-base font-bold text-[#163B65]">
+              Obesity Lifestyle ML Profile (Optional)
+            </h2>
+            <p className="text-xs text-[#64748B]">
+              Share dietary and activity habits to pair WHO BMI assessment with the Random Forest
+              behavioral propensity model.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div>
+              <label className="block text-xs font-semibold text-[#1E293B] mb-1">
+                Family History of Overweight?
+              </label>
+              <select
+                value={obesityProfile.family_history_with_overweight}
+                onChange={(e) =>
+                  setObesityProfile({
+                    ...obesityProfile,
+                    family_history_with_overweight: e.target.value,
+                  })
+                }
+                className="w-full rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-sm"
+              >
+                <option value="">Select</option>
+                <option value="yes">Yes</option>
+                <option value="no">No</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-[#1E293B] mb-1">
+                Frequent High-Calorie Foods?
+              </label>
+              <select
+                value={obesityProfile.FAVC}
+                onChange={(e) => setObesityProfile({ ...obesityProfile, FAVC: e.target.value })}
+                className="w-full rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-sm"
+              >
+                <option value="">Select</option>
+                <option value="yes">Yes</option>
+                <option value="no">No</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-[#1E293B] mb-1">
+                Vegetable Intake Score (1-3)
+              </label>
+              <select
+                value={obesityProfile.FCVC}
+                onChange={(e) => setObesityProfile({ ...obesityProfile, FCVC: e.target.value })}
+                className="w-full rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-sm"
+              >
+                <option value="">Select</option>
+                <option value="1">1 (Rarely)</option>
+                <option value="2">2 (Sometimes)</option>
+                <option value="3">3 (Always)</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-[#1E293B] mb-1">
+                Weekly Physical Activity (0-3)
+              </label>
+              <select
+                value={obesityProfile.FAF}
+                onChange={(e) => setObesityProfile({ ...obesityProfile, FAF: e.target.value })}
+                className="w-full rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-sm"
+              >
+                <option value="">Select</option>
+                <option value="0">0 (None)</option>
+                <option value="1">1 (1-2 days/wk)</option>
+                <option value="2">2 (2-4 days/wk)</option>
+                <option value="3">3 (4+ days/wk)</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-[#1E293B] mb-1">
+                Daily Water Intake (Liters)
+              </label>
+              <input
+                type="number"
+                step="0.5"
+                min="0.5"
+                max="5"
+                placeholder="2.0"
+                value={obesityProfile.CH2O}
+                onChange={(e) => setObesityProfile({ ...obesityProfile, CH2O: e.target.value })}
+                className="w-full rounded-lg border border-[#E2E8F0] px-3 py-2 text-sm font-mono tabular-nums"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-[#1E293B] mb-1">
+                Primary Transportation
+              </label>
+              <select
+                value={obesityProfile.MTRANS}
+                onChange={(e) => setObesityProfile({ ...obesityProfile, MTRANS: e.target.value })}
+                className="w-full rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-sm"
+              >
+                <option value="">Select</option>
+                <option value="Walking">Walking</option>
+                <option value="Bike">Bicycle</option>
+                <option value="Public_Transportation">Public Transit</option>
+                <option value="Automobile">Automobile</option>
+                <option value="Motorbike">Motorbike</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="mt-4">
+            <button
+              type="button"
+              disabled={savingObBaseline}
+              onClick={saveObesityBaseline}
+              className="rounded-lg bg-[#0D9488] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0F766E] disabled:opacity-60"
+            >
+              {savingObBaseline ? "Saving Profile..." : "Save Obesity Lifestyle Profile"}
             </button>
           </div>
         </section>

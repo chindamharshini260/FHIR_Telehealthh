@@ -88,7 +88,18 @@ type MLResult = {
   disease: string;
   prediction: number | null;
   probability: number | null;
+  ml_probability?: number | null;
+  ml_risk?: string;
+  guideline_risk?: string;
+  guideline_name?: string;
+  guideline_stage?: string;
   risk: string;
+  conflict_resolved?: boolean;
+  conflict_reason?: string | null;
+  assessment_mode?: string;
+  imputed_optional_fields?: string[];
+  recommendations?: string[];
+  model?: string;
   message?: string;
   disclaimer?: string;
   source?: string;
@@ -546,9 +557,12 @@ function DoctorDashboard() {
     const endpoint = endpointMap[condKey];
     if (!endpoint) return;
 
-    const { demo } = getPatientDemoAndConditions(record);
+    const { demo, condObjs } = getPatientDemoAndConditions(record);
+    const matchingCond = condObjs.find((c) => c.condition.toLowerCase() === condKey);
     const payload: Record<string, any> = {
       patientId: record.patient_id,
+      ...(matchingCond?.ml_profile || {}),
+      ...(record.ml_profile || {}),
       ...(record.readings || {}),
     };
     if (condKey === "obesity" && !payload.bmi && demo?.weight_kg && demo?.height_cm) {
@@ -765,21 +779,34 @@ function DoctorDashboard() {
         <div className="flex items-center gap-2 text-xs font-bold text-[#163B65]">
           <Activity className="h-4 w-4 text-[#2563EB]" />
           <span>{title}</span>
+          {result.model && (
+            <span className="rounded bg-white border border-[#BFDBFE] px-1.5 py-0.5 text-[10px] font-semibold text-[#0D9488]">
+              {result.model}
+            </span>
+          )}
         </div>
         <StatusBadge status={result.risk} label={`${result.risk} Risk`} />
       </div>
 
-      <div className="mt-3 grid grid-cols-3 gap-3">
+      <div className="mt-3 grid grid-cols-2 sm:grid-cols-4 gap-3">
         <div>
-          <div className="text-[11px] text-[#64748B]">Risk Tier</div>
+          <div className="text-[11px] text-[#64748B]">Final Hybrid Tier</div>
           <div className="text-sm font-bold text-[#163B65]">{result.risk}</div>
         </div>
         <div>
-          <div className="text-[11px] text-[#64748B]">Probability</div>
+          <div className="text-[11px] text-[#64748B]">ML Probability</div>
           <div className="text-sm font-bold text-[#163B65] font-mono tabular-nums">
-            {result.probability !== null && result.probability !== undefined
+            {result.ml_probability !== null && result.ml_probability !== undefined
+              ? `${result.ml_probability}%`
+              : result.probability !== null && result.probability !== undefined
               ? `${result.probability}%`
-              : "Guideline Engine"}
+              : "Guideline Triage"}
+          </div>
+        </div>
+        <div>
+          <div className="text-[11px] text-[#64748B]">Guideline Stage</div>
+          <div className="text-xs font-bold text-[#163B65]">
+            {result.guideline_stage || result.guideline_risk || "—"}
           </div>
         </div>
         <div>
@@ -794,8 +821,29 @@ function DoctorDashboard() {
         </div>
       </div>
 
+      {result.conflict_resolved && result.conflict_reason && (
+        <p className="mt-2.5 text-xs text-[#0F766E] bg-[#F0FDFA] border border-[#CCFBF1] rounded px-2.5 py-1.5">
+          {result.conflict_reason}
+        </p>
+      )}
       {result.message && (
         <p className="mt-2.5 text-xs text-[#1E293B] leading-relaxed">{result.message}</p>
+      )}
+      {Array.isArray(result.imputed_optional_fields) && result.imputed_optional_fields.length > 0 && (
+        <p className="mt-1.5 text-[11px] text-[#64748B]">
+          Optional model features imputed via training median/mode:{" "}
+          <span className="font-mono">{result.imputed_optional_fields.join(", ")}</span>
+        </p>
+      )}
+      {Array.isArray(result.recommendations) && result.recommendations.length > 0 && (
+        <ul className="mt-2.5 space-y-1 pt-2 border-t border-[#BFDBFE]/60">
+          {result.recommendations.map((rec, idx) => (
+            <li key={idx} className="text-xs text-[#1E293B] flex items-start gap-1.5">
+              <span className="mt-1.5 h-1.5 w-1.5 rounded-full bg-[#2563EB] shrink-0" />
+              <span>{rec}</span>
+            </li>
+          ))}
+        </ul>
       )}
       <p className="mt-2 text-[11px] text-[#64748B]">
         {result.disclaimer ||

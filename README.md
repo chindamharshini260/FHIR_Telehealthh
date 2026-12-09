@@ -84,3 +84,20 @@ SOURCE_DATABASE_URL="postgres://user:pass@host:5432/dbname" npm run migrate:pg-t
    - **Python Web Service (`fhir-telehealth-ml`)**
      - Build Command: `pip install -r ml-services/requirements.txt`
      - Start Command: `python ml-services/app.py`
+
+## Hybrid ML Models & Clinical Guidelines (All 8 Conditions)
+
+All 8 clinical conditions combine calibrated scikit-learn `.joblib` pipelines (`ml-services/models/`) with evidence-based medical guidelines and deterministic safety conflict resolution:
+
+| Condition | Trained ML Algorithm | Medical Guideline | Held-Out Test ROC-AUC |
+| --- | --- | --- | ---: |
+| Heart Disease | `LogisticRegression` (UCI Cleveland) | AHA/ACC Cardiac | 0.9513 |
+| Hypertension | `GradientBoosting_Calibrated` (Framingham) | AHA/ACC 2017 | 0.9573 |
+| Diabetes | `HistGradientBoosting_Calibrated` (Clinical EHR) | ADA Standards | 0.9772 |
+| Chronic Kidney Disease | `GradientBoosting_Calibrated` (CDC NHANES 2021–2023) | KDIGO 2024 | 0.8637 |
+| Obesity | `RandomForest_Calibrated` (UCI Lifestyle Non-SMOTE) | WHO Adult BMI | 0.8938 |
+| COPD | `HistGradientBoosting_Calibrated` (CDC NHANES 2009–2012) | GOLD COPD | 0.9167 |
+| Asthma | `GradientBoosting_Calibrated` (CDC NHANES 2009–2012) | GINA Asthma | 0.8290 |
+| Thyroid Disorders | `RandomForest_Calibrated` (UCI Garavan `thyroid0387`) | ATA Guidelines | 0.9929 |
+
+See `docs/ML_MODELS_AND_CLINICAL_INTEGRATION.md` for full dataset details, preprocessing, conflict-resolution rules, limitations, and reproducible evaluation scripts (`ml-services/evaluate_performance.py`, `ml-services/tests/test_models_and_api.py`).

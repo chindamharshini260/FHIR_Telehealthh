@@ -98,6 +98,50 @@ export class MlValidationError extends Error {
   }
 }
 
+export function loadModelRegistry(): Record<string, any> | null {
+  const candidates = [
+    path.resolve(__dirname, "../../../ml-services/models/model_registry.json"),
+    path.resolve(__dirname, "../../ml-services/models/model_registry.json"),
+    path.resolve(process.cwd(), "ml-services/models/model_registry.json"),
+    path.resolve(process.cwd(), "../ml-services/models/model_registry.json"),
+  ];
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p)) {
+        return JSON.parse(fs.readFileSync(p, "utf8")) as Record<string, any>;
+      }
+    } catch (err) {
+      console.warn("Unable to read model_registry.json at", p, err);
+    }
+  }
+  return null;
+}
+
+export async function fetchPythonMlMetadata(): Promise<Record<string, any> | null> {
+  if (env.flaskUrl) {
+    try {
+      const [healthRes, metaRes] = await Promise.all([
+        axios.get(`${env.flaskUrl}/health`, { timeout: 2500 }),
+        axios.get(`${env.flaskUrl}/models/metadata`, { timeout: 2500 }),
+      ]);
+      return {
+        source: "python_ml_service",
+        health: healthRes.data,
+        registry: metaRes.data,
+      };
+    } catch {
+      // Fallback to disk registry
+    }
+  }
+  const registry = loadModelRegistry();
+  return registry
+    ? {
+        source: "disk_model_registry",
+        registry,
+      }
+    : null;
+}
+
 export async function callPythonMlWithFallback<T extends Record<string, any>>(
   endpoint: string,
   payload: Record<string, any>,
@@ -106,7 +150,7 @@ export async function callPythonMlWithFallback<T extends Record<string, any>>(
   if (env.flaskUrl) {
     try {
       const response = await axios.post(`${env.flaskUrl}${endpoint}`, payload, {
-        timeout: 2500,
+        timeout: 4500,
       });
       return {
         ...(response.data as T),
@@ -121,7 +165,7 @@ export async function callPythonMlWithFallback<T extends Record<string, any>>(
           errData.invalid || {}
         );
       }
-      // Network/5xx fallback to calibrated Node engine using the exact same weights & clinical rules
+      // Network/5xx fallback to calibrated Node engine
     }
   }
 
@@ -650,24 +694,29 @@ export function evaluateUnifiedLocal(payload: {
   condition?: string;
   readings?: Record<string, any>;
   demographics?: Record<string, any>;
+  mlProfile?: Record<string, any>;
 }) {
   const condition = String(payload.condition || "general").trim();
   const condKey = condition.toLowerCase().replace(/-/g, "_").replace(/\s+/g, "_");
   const readings = (payload.readings || {}) as Record<string, any>;
   const demographics = (payload.demographics || {}) as Record<string, any>;
+  const mlProfile = (payload.mlProfile || {}) as Record<string, any>;
+  const merged = { ...demographics, ...mlProfile, ...readings };
 
-  if (condKey === "copd") return evaluateCopdLocal({ readings });
-  if (condKey === "asthma") return evaluateAsthmaLocal({ readings });
-  if (condKey === "ckd") return evaluateCkdLocal({ readings });
-  if (condKey === "obesity") return evaluateObesityLocal({ readings });
-  if (condKey === "thyroid") return evaluateThyroidLocal({ readings });
+  if (condKey === "copd") return evaluateCopdLocal({ readings: merged });
+  if (condKey === "asthma") return evaluateAsthmaLocal({ readings: merged });
+  if (condKey === "ckd" || condKey === "chronic_kidney_disease") return evaluateCkdLocal({ readings: merged });
+  if (condKey === "obesity") return evaluateObesityLocal({ readings: merged });
+  if (condKey === "thyroid" || condKey === "thyroid_disorder" || condKey === "thyroid_disorders") {
+    return evaluateThyroidLocal({ readings: merged });
+  }
 
   if (condKey === "diabetes") {
-    const glucose = numOrNull(readings, ["glucose", "blood_glucose_level"]);
-    const hba1c = numOrNull(readings, ["hba1c", "HbA1c", "HbA1c_level"]);
-    const age = numOrNull(demographics, ["age"]) ?? numOrNull(readings, ["age"]);
-    const bmi = numOrNull(readings, ["bmi", "BMI"]) ?? numOrNull(demographics, ["bmi"]);
-    const gender = demographics.biological_sex || demographics.gender || readings.gender;
+    const glucose = numOrNull(merged, ["glucose", "blood_glucose_level"]);
+    const hba1c = numOrNull(merged, ["hba1c", "HbA1c", "HbA1c_level"]);
+    const age = numOrNull(demographics, ["age"]) ?? numOrNull(merged, ["age"]);
+    const bmi = numOrNull(merged, ["bmi", "BMI"]) ?? numOrNull(demographics, ["bmi"]);
+    const gender = demographics.biological_sex || demographics.gender || merged.gender;
 
     if (
       glucose !== null &&
@@ -679,9 +728,9 @@ export function evaluateUnifiedLocal(payload: {
       return predictDiabetesLocal({
         gender,
         age,
-        hypertension: demographics.hypertension ?? 0,
-        heart_disease: demographics.heart_disease ?? 0,
-        smoking_history: demographics.smoking_history || "No Info",
+        hypertension: merged.hypertension ?? 0,
+        heart_disease: merged.heart_disease ?? 0,
+        smoking_history: merged.smoking_history || "No Info",
         bmi,
         HbA1c_level: hba1c,
         blood_glucose_level: glucose,
@@ -703,8 +752,8 @@ export function evaluateUnifiedLocal(payload: {
   }
 
   if (condKey === "hypertension") {
-    const sysBP = numOrNull(readings, ["systolic", "sysBP"]);
-    const diaBP = numOrNull(readings, ["diastolic", "diaBP"]);
+    const sysBP = numOrNull(merged, ["systolic", "sysBP"]);
+    const diaBP = numOrNull(merged, ["diastolic", "diaBP"]);
     if (sysBP === null || diaBP === null) {
       const missing: string[] = [];
       if (sysBP === null) missing.push("systolic");
@@ -729,7 +778,8 @@ export function evaluateUnifiedLocal(payload: {
 export async function evaluateHealthReading(
   condition: string,
   readings: Record<string, any>,
-  demographics: Record<string, any> = {}
+  demographics: Record<string, any> = {},
+  mlProfile: Record<string, any> = {}
 ) {
   const payload = {
     condition,
@@ -737,10 +787,12 @@ export async function evaluateHealthReading(
     demographics: {
       age: demographics.age,
       gender: demographics.biological_sex || demographics.gender,
+      biological_sex: demographics.biological_sex || demographics.gender,
       smoking_history: demographics.smoking_history,
       height_cm: demographics.height_cm,
       weight_kg: demographics.weight_kg,
     },
+    mlProfile,
   };
   return callPythonMlWithFallback("/evaluate", payload, () => evaluateUnifiedLocal(payload));
 }

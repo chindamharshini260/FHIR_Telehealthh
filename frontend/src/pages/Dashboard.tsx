@@ -32,7 +32,9 @@ import { apiFetch, parseJsonResponse } from "../services/api";
 import {
   fetchMlHistory,
   runMlAssessment,
+  type MLAssessmentResult,
   type MLPredictionHistoryItem,
+  type MlEndpoint,
 } from "../services/mlService";
 import {
   fetchMyProfile,
@@ -44,6 +46,7 @@ import {
   type HealthReadingRecord,
 } from "../services/readingsService";
 import {
+  CONDITION_GUIDELINE_META,
   checkDiabetesMlReadiness,
   checkHypertensionMlReadiness,
   getConditionName,
@@ -53,7 +56,6 @@ import {
   getVitalUnit,
   resolveReadingRisk,
 } from "../utils/clinical";
-import type { MlEndpoint } from "../services/mlService";
 
 type Appointment = {
   id: string;
@@ -94,6 +96,7 @@ function Dashboard() {
   const [labReports, setLabReports] = useState<LabReport[]>([]);
   const [loading, setLoading] = useState(true);
   const [runningModel, setRunningModel] = useState<string>("");
+  const [liveMlResults, setLiveMlResults] = useState<Record<string, MLAssessmentResult>>({});
 
   useEffect(() => {
     if (authLoading) return;
@@ -401,6 +404,7 @@ function Dashboard() {
     setRunningModel(modelKey);
     try {
       const res = await runMlAssessment(endpoint, payload);
+      setLiveMlResults((prev) => ({ ...prev, [modelKey.toLowerCase()]: res.prediction }));
       if (res.savedRecord) {
         setMlHistory((prev) => [res.savedRecord!, ...prev]);
       } else if (user) {
@@ -417,6 +421,89 @@ function Dashboard() {
       setRunningModel("");
     }
   };
+
+  const handleRunCardiacTelemetry = async (latestRec: HealthReadingRecord) => {
+    if (!user) return;
+    setRunningModel("heart_disease");
+    try {
+      const res = await apiFetch("/api/risk/evaluate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          patientId: user.id,
+          condition: "heart_disease",
+          readings: latestRec.readings || {},
+          save: true,
+        }),
+      });
+      const data = await parseJsonResponse(res);
+      if (!res.ok) {
+        throw new Error(data.message || "Unable to evaluate cardiac telemetry.");
+      }
+      setLiveMlResults((prev) => ({ ...prev, heart_disease: data.prediction }));
+      if (data.savedRecord) {
+        setMlHistory((prev) => [data.savedRecord, ...prev]);
+      }
+      showToast(
+        `Heart Disease telemetry check completed (${data.prediction.risk} Risk).`,
+        "success"
+      );
+    } catch (err: any) {
+      showToast(err?.message || "Unable to evaluate cardiac telemetry.", "error");
+    } finally {
+      setRunningModel("");
+    }
+  };
+
+  const renderHybridResultPanel = (res: MLAssessmentResult) => (
+    <div className="mt-3 rounded-lg border border-[#BFDBFE] bg-white p-3.5 space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-xs font-bold text-[#163B65]">
+          {res.guideline_stage || res.guideline_name || res.model || "Hybrid Clinical Assessment"}
+        </span>
+        <StatusBadge status={res.risk} label={`${res.risk} Risk`} />
+      </div>
+      <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-[#64748B]">
+        {res.ml_probability !== null && res.ml_probability !== undefined ? (
+          <span>
+            ML Probability:{" "}
+            <strong className="font-mono text-[#163B65]">{res.ml_probability}%</strong>
+          </span>
+        ) : (
+          <span>
+            Mode: <strong className="text-[#163B65]">Guideline Triage</strong>
+          </span>
+        )}
+        {res.guideline_risk && (
+          <span>
+            Guideline Tier: <strong className="text-[#163B65]">{res.guideline_risk}</strong>
+          </span>
+        )}
+      </div>
+      {res.conflict_resolved && res.conflict_reason && (
+        <p className="text-[11px] text-[#0F766E] bg-[#F0FDFA] border border-[#CCFBF1] rounded px-2.5 py-1.5">
+          {res.conflict_reason}
+        </p>
+      )}
+      {res.message && <p className="text-xs text-[#1E293B] leading-relaxed">{res.message}</p>}
+      {Array.isArray(res.imputed_optional_fields) && res.imputed_optional_fields.length > 0 && (
+        <p className="text-[11px] text-[#64748B]">
+          Optional secondary fields imputed cleanly:{" "}
+          <span className="font-mono">{res.imputed_optional_fields.join(", ")}</span>
+        </p>
+      )}
+      {Array.isArray(res.recommendations) && res.recommendations.length > 0 && (
+        <ul className="space-y-1 pt-1 border-t border-[#E2E8F0]">
+          {res.recommendations.slice(0, 2).map((rec, idx) => (
+            <li key={idx} className="text-[11px] text-[#1E293B] flex items-start gap-1.5">
+              <span className="mt-1.5 h-1 w-1 rounded-full bg-[#2563EB] shrink-0" />
+              <span>{rec}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
 
   const firstName = user?.name?.split(" ")[0] || "Patient";
 
@@ -715,213 +802,250 @@ function Dashboard() {
                 </div>
 
                 {diabetesCheck.ready && diabetesCheck.payload ? (
-                  <div className="mt-3 space-y-3">
-                    <p className="text-xs text-[#64748B]">
-                      Required glycemic and body-mass inputs are available from your latest logs.
-                    </p>
-                    <button
-                      type="button"
-                      disabled={runningModel === "diabetes"}
-                      onClick={() =>
-                        handleRunMl("diabetes", "/api/ml/diabetes", diabetesCheck.payload!)
-                      }
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-60"
-                    >
-                      <Activity className="h-3.5 w-3.5" />
-                      <span>
-                        {runningModel === "diabetes"
-                          ? "Calculating Risk..."
-                          : "Run Diabetes Risk Check"}
-                      </span>
-                    </button>
-                  </div>
-                ) : (
-                  <div className="mt-3 space-y-2.5">
-                    <p className="text-xs text-[#64748B]">
-                      Not enough valid data to run the Diabetes ML model yet. Still needed:
-                    </p>
-                    <ul className="text-xs text-[#1E293B] space-y-1 list-disc list-inside">
-                      {diabetesCheck.missing.map((m) => (
-                        <li key={m}>{m}</li>
-                      ))}
-                    </ul>
-                    <div className="pt-1 flex gap-2">
+                    <div className="mt-3 space-y-3">
+                      <p className="text-xs text-[#64748B]">
+                        Required glycemic and body-mass inputs are available from your latest logs.
+                      </p>
                       <button
                         type="button"
-                        onClick={() => navigate("/monitoring")}
-                        className="rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-semibold text-[#2563EB] hover:bg-[#EFF6FF]"
-                      >
-                        Log Glucose / HbA1c
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => navigate("/conditions")}
-                        className="rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-medium text-[#1E293B]"
-                      >
-                        Update Profile
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* Hypertension ML Module */}
-            {lowerConditions.includes("hypertension") && hypertensionCheck && (
-              <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-5">
-                <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-sm font-bold text-[#163B65]">
-                    Hypertension Risk Stratification
-                  </h3>
-                  <span className="rounded-md bg-white border border-[#E2E8F0] px-2 py-0.5 text-[11px] font-semibold text-[#0D9488]">
-                    ML Model
-                  </span>
-                </div>
-
-                {hypertensionCheck.ready && hypertensionCheck.payload ? (
-                  <div className="mt-3 space-y-3">
-                    <p className="text-xs text-[#64748B]">
-                      Latest blood pressure, heart rate, and clinical baseline profile are ready.
-                    </p>
-                    <button
-                      type="button"
-                      disabled={runningModel === "hypertension"}
-                      onClick={() =>
-                        handleRunMl(
-                          "hypertension",
-                          "/api/ml/hypertension",
-                          hypertensionCheck.payload!
-                        )
-                      }
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-60"
-                    >
-                      <Activity className="h-3.5 w-3.5" />
-                      <span>
-                        {runningModel === "hypertension"
-                          ? "Calculating Risk..."
-                          : "Run Hypertension Risk Check"}
-                      </span>
-                    </button>
-                  </div>
-                ) : (
-                  <div className="mt-3 space-y-2.5">
-                    <p className="text-xs text-[#64748B]">
-                      Additional baseline or vital fields are needed for Hypertension ML scoring:
-                    </p>
-                    <ul className="text-xs text-[#1E293B] space-y-1 list-disc list-inside">
-                      {hypertensionCheck.missing.map((m) => (
-                        <li key={m}>{m}</li>
-                      ))}
-                    </ul>
-                    <div className="pt-1 flex gap-2">
-                      <button
-                        type="button"
-                        onClick={() => navigate("/monitoring")}
-                        className="rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-semibold text-[#2563EB] hover:bg-[#EFF6FF]"
-                      >
-                        Log Blood Pressure
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => navigate("/conditions")}
-                        className="rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-medium text-[#1E293B]"
-                      >
-                        Complete Baseline
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* Other Condition Clinical Monitoring & Engine Cards */}
-            {conditions
-              .filter(
-                (c) =>
-                  c.condition.toLowerCase() !== "diabetes" &&
-                  c.condition.toLowerCase() !== "hypertension"
-              )
-              .map((c) => {
-                const lowerKey = c.condition.toLowerCase();
-                const condReadings = readings.filter(
-                  (r) => r.condition.toLowerCase() === lowerKey
-                );
-                const latestCondRec = condReadings[0];
-                const condRisk = latestCondRec
-                  ? resolveReadingRisk(latestCondRec)
-                  : "Monitoring";
-
-                const endpointMap: Record<string, MlEndpoint> = {
-                  copd: "/api/ml/copd",
-                  asthma: "/api/ml/asthma",
-                  ckd: "/api/ml/ckd",
-                  obesity: "/api/ml/obesity",
-                  thyroid: "/api/ml/thyroid",
-                };
-                const targetEndpoint = endpointMap[lowerKey];
-
-                return (
-                  <div key={c.id} className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-5">
-                    <div className="flex items-center justify-between gap-2">
-                      <h3 className="text-sm font-bold text-[#163B65]">
-                        {getConditionName(c.condition, c.condition_details)} Monitoring
-                      </h3>
-                      <StatusBadge
-                        status={condRisk === "Monitoring" ? "neutral" : condRisk}
-                        label={
-                          condRisk === "Monitoring"
-                            ? "Awaiting Vitals"
-                            : condRisk === "Incomplete"
-                            ? "Incomplete Data"
-                            : `${condRisk} Risk`
+                        disabled={runningModel === "diabetes"}
+                        onClick={() =>
+                          handleRunMl("diabetes", "/api/ml/diabetes", diabetesCheck.payload!)
                         }
-                      />
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-60"
+                      >
+                        <Activity className="h-3.5 w-3.5" />
+                        <span>
+                          {runningModel === "diabetes"
+                            ? "Calculating Risk..."
+                            : "Run Diabetes Risk Check"}
+                        </span>
+                      </button>
+                      {liveMlResults.diabetes && renderHybridResultPanel(liveMlResults.diabetes)}
                     </div>
-                    <p className="mt-2 text-xs text-[#64748B] leading-relaxed">
-                      {latestCondRec
-                        ? `Last logged on ${new Date(latestCondRec.recorded_at).toLocaleString()}.`
-                        : lowerKey === "heart_disease"
-                        ? "Log BP, heart rate, and SpO2 in Health Monitoring. Full cardiology ML scoring requires clinical workup inputs from your physician."
-                        : "No readings recorded for this condition yet. Log vitals in Health Monitoring to track trends."}
-                    </p>
-                    {latestCondRec?.risk_summary && (
-                      <p className="mt-1.5 text-xs text-[#1E293B]">{latestCondRec.risk_summary}</p>
-                    )}
-                    {targetEndpoint && latestCondRec && user && (
-                      <div className="mt-3">
+                  ) : (
+                    <div className="mt-3 space-y-2.5">
+                      <p className="text-xs text-[#64748B]">
+                        Not enough valid data to run the Diabetes ML model yet. Still needed:
+                      </p>
+                      <ul className="text-xs text-[#1E293B] space-y-1 list-disc list-inside">
+                        {diabetesCheck.missing.map((m) => (
+                          <li key={m}>{m}</li>
+                        ))}
+                      </ul>
+                      <div className="pt-1 flex gap-2">
                         <button
                           type="button"
-                          disabled={runningModel === lowerKey}
-                          onClick={() =>
-                            handleRunMl(lowerKey, targetEndpoint, {
-                              patientId: user.id,
-                              ...(latestCondRec.readings || {}),
-                              ...(lowerKey === "obesity" &&
-                              !latestCondRec.readings?.bmi &&
-                              profile?.demographics?.weight_kg &&
-                              profile?.demographics?.height_cm
-                                ? {
-                                    weight: profile.demographics.weight_kg,
-                                    height: profile.demographics.height_cm,
-                                  }
-                                : {}),
-                            })
-                          }
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-semibold text-[#2563EB] hover:bg-[#EFF6FF] disabled:opacity-60"
+                          onClick={() => navigate("/monitoring")}
+                          className="rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-semibold text-[#2563EB] hover:bg-[#EFF6FF]"
                         >
-                          <Activity className="h-3.5 w-3.5" />
-                          <span>
-                            {runningModel === lowerKey
-                              ? "Evaluating..."
-                              : `Run ${getConditionName(c.condition)} Risk Check`}
-                          </span>
+                          Log Glucose / HbA1c
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => navigate("/conditions")}
+                          className="rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-medium text-[#1E293B]"
+                        >
+                          Update Profile
                         </button>
                       </div>
-                    )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Hypertension ML Module */}
+              {lowerConditions.includes("hypertension") && hypertensionCheck && (
+                <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-5">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-sm font-bold text-[#163B65]">
+                      Hypertension Risk Stratification
+                    </h3>
+                    <span className="rounded-md bg-white border border-[#E2E8F0] px-2 py-0.5 text-[11px] font-semibold text-[#0D9488]">
+                      ML + AHA/ACC
+                    </span>
                   </div>
-                );
-              })}
-          </div>
+
+                  {hypertensionCheck.ready && hypertensionCheck.payload ? (
+                    <div className="mt-3 space-y-3">
+                      <p className="text-xs text-[#64748B]">
+                        Latest blood pressure, heart rate, and clinical baseline profile are ready.
+                      </p>
+                      <button
+                        type="button"
+                        disabled={runningModel === "hypertension"}
+                        onClick={() =>
+                          handleRunMl(
+                            "hypertension",
+                            "/api/ml/hypertension",
+                            hypertensionCheck.payload!
+                          )
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-60"
+                      >
+                        <Activity className="h-3.5 w-3.5" />
+                        <span>
+                          {runningModel === "hypertension"
+                            ? "Calculating Risk..."
+                            : "Run Hypertension Risk Check"}
+                        </span>
+                      </button>
+                      {liveMlResults.hypertension &&
+                        renderHybridResultPanel(liveMlResults.hypertension)}
+                    </div>
+                  ) : (
+                    <div className="mt-3 space-y-2.5">
+                      <p className="text-xs text-[#64748B]">
+                        Additional baseline or vital fields are needed for Hypertension ML scoring:
+                      </p>
+                      <ul className="text-xs text-[#1E293B] space-y-1 list-disc list-inside">
+                        {hypertensionCheck.missing.map((m) => (
+                          <li key={m}>{m}</li>
+                        ))}
+                      </ul>
+                      <div className="pt-1 flex gap-2">
+                        <button
+                          type="button"
+                          onClick={() => navigate("/monitoring")}
+                          className="rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-semibold text-[#2563EB] hover:bg-[#EFF6FF]"
+                        >
+                          Log Blood Pressure
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => navigate("/conditions")}
+                          className="rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-medium text-[#1E293B]"
+                        >
+                          Complete Baseline
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Other 6 Hybrid ML + Guideline Condition Cards */}
+              {conditions
+                .filter(
+                  (c) =>
+                    c.condition.toLowerCase() !== "diabetes" &&
+                    c.condition.toLowerCase() !== "hypertension"
+                )
+                .map((c) => {
+                  const lowerKey = c.condition.toLowerCase();
+                  const condReadings = readings.filter(
+                    (r) => r.condition.toLowerCase() === lowerKey
+                  );
+                  const latestCondRec = condReadings[0];
+                  const condRisk = latestCondRec
+                    ? resolveReadingRisk(latestCondRec)
+                    : "Monitoring";
+
+                  const endpointMap: Record<string, MlEndpoint> = {
+                    copd: "/api/ml/copd",
+                    asthma: "/api/ml/asthma",
+                    ckd: "/api/ml/ckd",
+                    obesity: "/api/ml/obesity",
+                    thyroid: "/api/ml/thyroid",
+                  };
+                  const targetEndpoint = endpointMap[lowerKey];
+                  const guidelineInfo = CONDITION_GUIDELINE_META[lowerKey];
+                  const activeResult = liveMlResults[lowerKey];
+                  const canEvaluateObesityFromDemo =
+                    lowerKey === "obesity" &&
+                    !latestCondRec &&
+                    Boolean(profile?.demographics?.weight_kg && profile?.demographics?.height_cm);
+
+                  return (
+                    <div key={c.id} className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h3 className="text-sm font-bold text-[#163B65]">
+                          {getConditionName(c.condition, c.condition_details)} Risk Support
+                        </h3>
+                        <div className="flex items-center gap-1.5">
+                          {guidelineInfo && (
+                            <span className="rounded-md bg-white border border-[#E2E8F0] px-2 py-0.5 text-[11px] font-semibold text-[#0D9488]">
+                              ML + {guidelineInfo.guideline}
+                            </span>
+                          )}
+                          <StatusBadge
+                            status={condRisk === "Monitoring" ? "neutral" : condRisk}
+                            label={
+                              condRisk === "Monitoring"
+                                ? "Awaiting Vitals"
+                                : condRisk === "Incomplete"
+                                ? "Incomplete Data"
+                                : `${condRisk} Risk`
+                            }
+                          />
+                        </div>
+                      </div>
+                      <p className="mt-2 text-xs text-[#64748B] leading-relaxed">
+                        {latestCondRec
+                          ? `Last logged on ${new Date(latestCondRec.recorded_at).toLocaleString()}.`
+                          : lowerKey === "heart_disease"
+                          ? "Log resting BP, heart rate, and SpO2 in Health Monitoring. Full UCI cardiac ML scoring runs during clinical workup review."
+                          : "No readings recorded for this condition yet. Log vitals in Health Monitoring to run hybrid ML & guideline assessment."}
+                      </p>
+                      {latestCondRec?.risk_summary && (
+                        <p className="mt-1.5 text-xs text-[#1E293B]">{latestCondRec.risk_summary}</p>
+                      )}
+
+                      {lowerKey === "heart_disease" && latestCondRec && user && (
+                        <div className="mt-3">
+                          <button
+                            type="button"
+                            disabled={runningModel === "heart_disease"}
+                            onClick={() => handleRunCardiacTelemetry(latestCondRec)}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-60"
+                          >
+                            <Activity className="h-3.5 w-3.5" />
+                            <span>
+                              {runningModel === "heart_disease"
+                                ? "Evaluating..."
+                                : "Run Cardiac Telemetry Check"}
+                            </span>
+                          </button>
+                        </div>
+                      )}
+
+                      {targetEndpoint && (latestCondRec || canEvaluateObesityFromDemo) && user && (
+                        <div className="mt-3">
+                          <button
+                            type="button"
+                            disabled={runningModel === lowerKey}
+                            onClick={() =>
+                              handleRunMl(lowerKey, targetEndpoint, {
+                                patientId: user.id,
+                                ...(latestCondRec?.readings || {}),
+                                ...(lowerKey === "obesity" &&
+                                !latestCondRec?.readings?.bmi &&
+                                profile?.demographics?.weight_kg &&
+                                profile?.demographics?.height_cm
+                                  ? {
+                                      weight: profile.demographics.weight_kg,
+                                      height: profile.demographics.height_cm,
+                                    }
+                                  : {}),
+                              })
+                            }
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-60"
+                          >
+                            <Activity className="h-3.5 w-3.5" />
+                            <span>
+                              {runningModel === lowerKey
+                                ? "Evaluating..."
+                                : `Run ${getConditionName(c.condition)} Risk Check`}
+                            </span>
+                          </button>
+                        </div>
+                      )}
+
+                      {activeResult && renderHybridResultPanel(activeResult)}
+                    </div>
+                  );
+                })}
+            </div>
 
           {/* Persisted ML Prediction History */}
           {mlHistory.length > 0 && (

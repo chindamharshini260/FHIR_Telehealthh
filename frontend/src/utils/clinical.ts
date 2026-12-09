@@ -58,6 +58,44 @@ export const CONDITION_META: Record<
   },
 };
 
+export const CONDITION_GUIDELINE_META: Record<
+  string,
+  { guideline: string; algorithm: string }
+> = {
+  heart_disease: {
+    guideline: "AHA/ACC Cardiac",
+    algorithm: "LogisticRegression + AHA/ACC",
+  },
+  hypertension: {
+    guideline: "AHA/ACC 2017 BP",
+    algorithm: "GradientBoosting + AHA/ACC",
+  },
+  diabetes: {
+    guideline: "ADA Glycemic",
+    algorithm: "HistGradientBoosting + ADA",
+  },
+  ckd: {
+    guideline: "KDIGO 2024",
+    algorithm: "GradientBoosting + KDIGO",
+  },
+  obesity: {
+    guideline: "WHO Adult BMI",
+    algorithm: "RandomForest + WHO BMI",
+  },
+  copd: {
+    guideline: "GOLD COPD",
+    algorithm: "HistGradientBoosting + GOLD",
+  },
+  asthma: {
+    guideline: "GINA Asthma",
+    algorithm: "GradientBoosting + GINA",
+  },
+  thyroid: {
+    guideline: "ATA Thyroid",
+    algorithm: "RandomForest + ATA",
+  },
+};
+
 export const VITAL_LABELS: Record<string, string> = {
   glucose: "Blood Glucose",
   hba1c: "HbA1c",
@@ -70,11 +108,20 @@ export const VITAL_LABELS: Record<string, string> = {
   spo2: "SpO2",
   respiratoryRate: "Respiratory Rate",
   peakFlow: "Peak Flow",
+  fev1_l: "FEV1",
+  fvc_l: "FVC",
   creatinine: "Creatinine",
   egfr: "eGFR",
+  blood_urea_nitrogen: "BUN",
+  albumin_serum: "Serum Albumin",
+  acr: "Urine ACR",
   tsh: "TSH",
   t3: "T3",
   t4: "T4",
+  wheezing: "Wheezing",
+  cough: "Chronic Cough",
+  night_cough: "Night Cough",
+  phlegm: "Phlegm",
   smoking_history: "Smoking History",
 };
 
@@ -90,11 +137,20 @@ export const VITAL_UNITS: Record<string, string> = {
   spo2: "%",
   respiratoryRate: "breaths/min",
   peakFlow: "L/min",
+  fev1_l: "L",
+  fvc_l: "L",
   creatinine: "mg/dL",
   egfr: "mL/min",
+  blood_urea_nitrogen: "mg/dL",
+  albumin_serum: "g/dL",
+  acr: "mg/g",
   tsh: "mIU/L",
   t3: "ng/dL",
   t4: "ug/dL",
+  wheezing: "",
+  cough: "",
+  night_cough: "",
+  phlegm: "",
   smoking_history: "",
 };
 
