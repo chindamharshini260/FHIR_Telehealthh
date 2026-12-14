@@ -29,7 +29,7 @@ services:
     name: fhir-telehealth-ml
     runtime: python
     plan: starter
-    buildCommand: pip install -r ml-services/requirements.txt
+    buildCommand: pip install -r ml-services/requirements.txt && OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python ml-services/train_all_models.py
     startCommand: python ml-services/app.py
     healthCheckPath: /health
     envVars:

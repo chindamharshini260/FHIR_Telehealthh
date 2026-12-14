@@ -46,6 +46,11 @@ DISCLAIMER = (
 )
 
 if not os.path.exists(REGISTRY_PATH):
+    print(f"Model registry missing at {REGISTRY_PATH}; generating models via train_all_models.py...")
+    from train_all_models import train_and_evaluate_all
+    train_and_evaluate_all()
+
+if not os.path.exists(REGISTRY_PATH):
     raise FileNotFoundError(
         f"Missing model registry at {REGISTRY_PATH}. Run `python3 ml-services/train_all_models.py` first."
     )

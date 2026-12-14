@@ -38,6 +38,26 @@ async function waitForMlHealth(baseUrl: string, attempts = 15, delayMs = 200): P
   return false;
 }
 
+function resolvePythonBinary(): string {
+  if (process.env.PYTHON_BIN) return process.env.PYTHON_BIN;
+  const venvCandidates =
+    process.platform === "win32"
+      ? [
+          path.resolve(__dirname, "ml-services", "venv", "Scripts", "python.exe"),
+          path.resolve(__dirname, "ml-services", ".venv", "Scripts", "python.exe"),
+          path.resolve(__dirname, "venv", "Scripts", "python.exe"),
+        ]
+      : [
+          path.resolve(__dirname, "ml-services", "venv", "bin", "python"),
+          path.resolve(__dirname, "ml-services", ".venv", "bin", "python"),
+          path.resolve(__dirname, "venv", "bin", "python"),
+        ];
+  for (const candidate of venvCandidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return process.platform === "win32" ? "python" : "python3";
+}
+
 async function ensurePythonMlService(): Promise<void> {
   if (!env.flaskUrl) return;
   const alreadyHealthy = await waitForMlHealth(env.flaskUrl, 1, 50);
@@ -58,10 +78,16 @@ async function ensurePythonMlService(): Promise<void> {
     return;
   }
 
-  const pythonBin = process.env.PYTHON_BIN || (process.platform === "win32" ? "python" : "python3");
+  const pythonBin = resolvePythonBinary();
   mlChild = spawn(pythonBin, [mlScript], {
     cwd: path.resolve(__dirname, "ml-services"),
-    env: { ...process.env, FLASK_PORT: String(port), PYTHONUNBUFFERED: "1" },
+    env: {
+      ...process.env,
+      FLASK_PORT: String(port),
+      PYTHONUNBUFFERED: "1",
+      OMP_NUM_THREADS: "1",
+      OPENBLAS_NUM_THREADS: "1",
+    },
     stdio: ["ignore", "pipe", "pipe"],
   });
 

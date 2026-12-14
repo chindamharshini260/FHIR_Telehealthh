@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-09T07:25:31.169054+00:00",
+  "generated_at": "2026-12-09T13:56:57.531629+00:00",
   "final_models": {
     "heart_disease": {
       "disease_key": "heart_disease",
@@ -634,7 +634,7 @@
       "train_n": 242,
       "test_n": 61,
       "pos_rate": 0.4587,
-      "cv_roc_auc": 0.8688,
+      "cv_roc_auc": 0.8684,
       "train_roc_auc": 0.9965,
       "test_roc_auc": 0.9589,
       "test_pr_auc": 0.9499,
@@ -938,7 +938,7 @@
       "train_n": 486,
       "test_n": 122,
       "pos_rate": 0.2697,
-      "cv_roc_auc": 0.8723,
+      "cv_roc_auc": 0.872,
       "train_roc_auc": 0.9811,
       "test_roc_auc": 0.8839,
       "test_pr_auc": 0.8421,
