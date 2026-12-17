@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { FormEvent } from "react";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { ArrowLeft, Eye, EyeOff, Lock, Mail, User } from "lucide-react";
 import { BrandLogo } from "../components/BrandLogo";
 import { useAuth } from "../context/AuthContext";
@@ -24,13 +24,26 @@ function Signup() {
     e.preventDefault();
     setErrorMessage("");
 
-    if (!name.trim() || !email.trim() || !password || !confirmPassword) {
+    const cleanName = name.trim();
+    const cleanEmail = email.trim();
+
+    if (!cleanName || !cleanEmail || !password || !confirmPassword) {
       setErrorMessage("Please fill in all fields.");
       return;
     }
 
-    if (password.length < 6) {
-      setErrorMessage("Password must be at least 6 characters.");
+    if (cleanName.length < 2 || cleanName.length > 120) {
+      setErrorMessage("Full name must be between 2 and 120 characters.");
+      return;
+    }
+
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setErrorMessage("Please enter a valid email address.");
+      return;
+    }
+
+    if (password.length < 8) {
+      setErrorMessage("Password must be at least 8 characters.");
       return;
     }
 
@@ -101,7 +114,7 @@ function Signup() {
             </p>
             <h1 className="mt-1.5 text-2xl font-bold text-[#163B65]">Create your account</h1>
             <p className="mt-1 text-sm text-[#64748B]">
-              Start logging daily vitals and connecting with your care team.
+              Start logging daily vitals and connecting with your care team. Self-registration creates a Patient account; doctor accounts are created only by an administrator.
             </p>
           </div>
 
@@ -149,7 +162,7 @@ function Signup() {
                 <input
                   id="signup-password"
                   type={showPassword ? "text" : "password"}
-                  placeholder="Create a password (min 6 chars)"
+                  placeholder="Create a password (min 8 chars)"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   className="w-full rounded-lg border border-[#E2E8F0] bg-white pl-10 pr-11 py-2.5 text-sm text-[#1E293B] focus:outline-none focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/15"
@@ -202,13 +215,12 @@ function Signup() {
 
           <div className="mt-6 pt-5 border-t border-[#E2E8F0] flex items-center justify-between text-sm">
             <span className="text-[#64748B]">Already registered?</span>
-            <button
-              type="button"
-              onClick={() => navigate("/login")}
+            <Link
+              to="/login?role=patient"
               className="font-semibold text-[#2563EB] hover:text-[#1D4ED8]"
             >
               Sign In
-            </button>
+            </Link>
           </div>
         </div>
       </main>

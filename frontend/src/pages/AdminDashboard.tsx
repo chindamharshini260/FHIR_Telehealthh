@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
 import { useNavigate } from "react-router-dom";
-import { Plus, ShieldCheck, X } from "lucide-react";
+import { Eye, EyeOff, KeyRound, Plus, RefreshCw, ShieldCheck, X } from "lucide-react";
 import { AppShell } from "../layouts/AppShell";
 import { StatusBadge } from "../components/StatusBadge";
 import { useAuth } from "../context/AuthContext";
@@ -17,6 +17,32 @@ type UserSummary = {
   created_at?: string;
 };
 
+function generateStrongPassword(length = 14): string {
+  const upper = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+  const lower = "abcdefghijkmnopqrstuvwxyz";
+  const digits = "23456789";
+  const symbols = "!@#$%^&*";
+  const all = upper + lower + digits + symbols;
+  const pick = (charset: string) => {
+    const arr = new Uint32Array(1);
+    window.crypto.getRandomValues(arr);
+    return charset[arr[0] % charset.length];
+  };
+
+  const chars = [pick(upper), pick(lower), pick(digits), pick(symbols)];
+  while (chars.length < length) {
+    chars.push(pick(all));
+  }
+  // Fisher-Yates shuffle using crypto RNG
+  const rand = new Uint32Array(chars.length);
+  window.crypto.getRandomValues(rand);
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = rand[i] % (i + 1);
+    [chars[i], chars[j]] = [chars[j], chars[i]];
+  }
+  return chars.join("");
+}
+
 function AdminDashboard() {
   const navigate = useNavigate();
   const { user, onboardingCompleted, authLoading } = useAuth();
@@ -25,13 +51,28 @@ function AdminDashboard() {
   const [users, setUsers] = useState<UserSummary[]>([]);
   const [roleFilter, setRoleFilter] = useState("all");
   const [loading, setLoading] = useState(true);
-  const [modalOpen, setModalOpen] = useState(false);
 
+  // Provision user modal
+  const [modalOpen, setModalOpen] = useState(false);
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [role, setRole] = useState("doctor");
-  const [password, setPassword] = useState("password");
+  const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [creating, setCreating] = useState(false);
+
+  // Reset doctor/patient password modal
+  const [resetTarget, setResetTarget] = useState<UserSummary | null>(null);
+  const [resetNewPassword, setResetNewPassword] = useState("");
+  const [showResetPassword, setShowResetPassword] = useState(false);
+  const [resettingPassword, setResettingPassword] = useState(false);
+
+  // Change own admin password modal
+  const [changePwOpen, setChangePwOpen] = useState(false);
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [ownNewPassword, setOwnNewPassword] = useState("");
+  const [ownConfirmPassword, setOwnConfirmPassword] = useState("");
+  const [changingOwnPw, setChangingOwnPw] = useState(false);
 
   useEffect(() => {
     if (authLoading) return;
@@ -62,10 +103,23 @@ function AdminDashboard() {
     }
   };
 
+  const closeCreateModal = () => {
+    setModalOpen(false);
+    setName("");
+    setEmail("");
+    setRole("doctor");
+    setPassword("");
+    setShowPassword(false);
+  };
+
   const handleCreateUser = async (e: FormEvent) => {
     e.preventDefault();
-    if (!name.trim() || !email.trim()) {
-      showToast("Name and email are required.", "error");
+    if (name.trim().length < 2 || !email.trim()) {
+      showToast("Full name (min 2 chars) and email are required.", "error");
+      return;
+    }
+    if (password.length < 8) {
+      showToast("Temporary password must be at least 8 characters.", "error");
       return;
     }
 
@@ -81,15 +135,91 @@ function AdminDashboard() {
         showToast(data.message || "Failed to add user.", "error");
         return;
       }
-      showToast(`Created ${role} account for ${name}.`, "success");
-      setModalOpen(false);
-      setName("");
-      setEmail("");
+      showToast(`Created ${role} account for ${name.trim()}.`, "success");
+      closeCreateModal();
       await fetchUsers();
     } catch {
       showToast("Unable to create user.", "error");
     } finally {
       setCreating(false);
+    }
+  };
+
+  const closeResetModal = () => {
+    setResetTarget(null);
+    setResetNewPassword("");
+    setShowResetPassword(false);
+  };
+
+  const handleResetUserPassword = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!resetTarget) return;
+    if (resetNewPassword.length < 8) {
+      showToast("New password must be at least 8 characters.", "error");
+      return;
+    }
+
+    setResettingPassword(true);
+    try {
+      const res = await apiFetch(`/api/admin/users/${encodeURIComponent(resetTarget.id)}/password`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ newPassword: resetNewPassword }),
+      });
+      const data = await parseJsonResponse(res);
+      if (!res.ok) {
+        showToast(data.message || "Failed to reset password.", "error");
+        return;
+      }
+      showToast(`Updated password for ${resetTarget.name}.`, "success");
+      closeResetModal();
+    } catch {
+      showToast("Unable to reset password.", "error");
+    } finally {
+      setResettingPassword(false);
+    }
+  };
+
+  const closeChangePwModal = () => {
+    setChangePwOpen(false);
+    setCurrentPassword("");
+    setOwnNewPassword("");
+    setOwnConfirmPassword("");
+  };
+
+  const handleChangeOwnPassword = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!currentPassword) {
+      showToast("Enter your current password.", "error");
+      return;
+    }
+    if (ownNewPassword.length < 8) {
+      showToast("New password must be at least 8 characters.", "error");
+      return;
+    }
+    if (ownNewPassword !== ownConfirmPassword) {
+      showToast("New passwords do not match.", "error");
+      return;
+    }
+
+    setChangingOwnPw(true);
+    try {
+      const res = await apiFetch("/api/auth/change-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ currentPassword, newPassword: ownNewPassword }),
+      });
+      const data = await parseJsonResponse(res);
+      if (!res.ok) {
+        showToast(data.message || "Failed to change password.", "error");
+        return;
+      }
+      showToast("Administrator password updated.", "success");
+      closeChangePwModal();
+    } catch {
+      showToast("Unable to update password.", "error");
+    } finally {
+      setChangingOwnPw(false);
     }
   };
 
@@ -109,7 +239,12 @@ function AdminDashboard() {
       action={
         <button
           type="button"
-          onClick={() => setModalOpen(true)}
+          onClick={() => {
+            setRole("doctor");
+            setPassword("");
+            setShowPassword(false);
+            setModalOpen(true);
+          }}
           className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-4 py-2 text-sm font-semibold text-white hover:bg-[#1D4ED8] whitespace-nowrap"
         >
           <Plus className="h-4 w-4" />
@@ -139,7 +274,7 @@ function AdminDashboard() {
           <div className="mt-2 text-2xl font-bold text-[#163B65] font-mono tabular-nums">
             {adminCount}
           </div>
-          <p className="mt-1 text-xs text-[#64748B]">System governance accounts</p>
+          <p className="mt-1 text-xs text-[#64748B]">System governance account</p>
         </div>
 
         <div className="bg-white rounded-xl border border-[#E2E8F0] p-5">
@@ -197,6 +332,7 @@ function AdminDashboard() {
                   <th className="py-3 px-6">Email</th>
                   <th className="py-3 px-6">Account ID</th>
                   <th className="py-3 px-6">Role</th>
+                  <th className="py-3 px-6 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#E2E8F0] text-sm">
@@ -217,6 +353,35 @@ function AdminDashboard() {
                         label={u.role.replace("_", " ").replace(/\b\w/g, (c) => c.toUpperCase())}
                       />
                     </td>
+                    <td className="py-3.5 px-6 text-right">
+                      {u.role === "admin" ? (
+                        u.id === user?.id ? (
+                          <button
+                            type="button"
+                            onClick={() => setChangePwOpen(true)}
+                            className="inline-flex items-center gap-1 text-xs font-semibold text-[#2563EB] hover:text-[#1D4ED8] whitespace-nowrap"
+                          >
+                            <KeyRound className="h-3.5 w-3.5" />
+                            <span>Change Password</span>
+                          </button>
+                        ) : (
+                          <span className="text-xs text-[#94A3B8]">—</span>
+                        )
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setResetTarget(u);
+                            setResetNewPassword("");
+                            setShowResetPassword(false);
+                          }}
+                          className="inline-flex items-center gap-1 text-xs font-semibold text-[#2563EB] hover:text-[#1D4ED8] whitespace-nowrap"
+                        >
+                          <KeyRound className="h-3.5 w-3.5" />
+                          <span>Reset Password</span>
+                        </button>
+                      )}
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -225,6 +390,7 @@ function AdminDashboard() {
         )}
       </section>
 
+      {/* Provision User Modal */}
       {modalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#163B65]/30 p-4">
           <div className="w-full max-w-md bg-white rounded-2xl border border-[#E2E8F0] p-6 shadow-xl">
@@ -232,8 +398,9 @@ function AdminDashboard() {
               <h2 className="text-base font-bold text-[#163B65]">Provision Platform User</h2>
               <button
                 type="button"
-                onClick={() => setModalOpen(false)}
+                onClick={closeCreateModal}
                 className="p-1 text-[#64748B] hover:text-[#1E293B]"
+                aria-label="Close modal"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -271,26 +438,54 @@ function AdminDashboard() {
                 >
                   <option value="doctor">Doctor</option>
                   <option value="patient">Patient</option>
-                  <option value="admin">Administrator</option>
+                  {adminCount === 0 && <option value="admin">Administrator</option>}
                 </select>
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-[#1E293B] mb-1">
-                  Temporary Password
-                </label>
-                <input
-                  type="text"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  className="w-full rounded-lg border border-[#E2E8F0] px-3 py-2 text-sm font-mono"
-                />
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-xs font-semibold text-[#1E293B]">
+                    Temporary Password
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPassword(generateStrongPassword());
+                      setShowPassword(true);
+                    }}
+                    className="inline-flex items-center gap-1 text-xs font-semibold text-[#2563EB] hover:text-[#1D4ED8]"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    <span>Generate</span>
+                  </button>
+                </div>
+                <div className="relative">
+                  <input
+                    type={showPassword ? "text" : "password"}
+                    autoComplete="new-password"
+                    placeholder="Minimum 8 characters"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    className="w-full rounded-lg border border-[#E2E8F0] pl-3 pr-10 py-2 text-sm font-mono"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((prev) => !prev)}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-[#64748B] hover:text-[#1E293B]"
+                    aria-label={showPassword ? "Hide password" : "Show password"}
+                  >
+                    {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
+                <p className="mt-1 text-xs text-[#64748B]">
+                  Share this temporary password securely. It is not displayed again after saving.
+                </p>
               </div>
 
               <div className="flex justify-end gap-2.5 pt-2">
                 <button
                   type="button"
-                  onClick={() => setModalOpen(false)}
+                  onClick={closeCreateModal}
                   className="rounded-lg border border-[#E2E8F0] px-4 py-2 text-xs font-medium text-[#1E293B]"
                 >
                   Cancel
@@ -301,6 +496,162 @@ function AdminDashboard() {
                   className="rounded-lg bg-[#2563EB] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-60"
                 >
                   {creating ? "Saving..." : "Create Account"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Reset Doctor/Patient Password Modal */}
+      {resetTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#163B65]/30 p-4">
+          <div className="w-full max-w-md bg-white rounded-2xl border border-[#E2E8F0] p-6 shadow-xl">
+            <div className="flex items-center justify-between pb-3 border-b border-[#E2E8F0]">
+              <h2 className="text-base font-bold text-[#163B65]">Reset User Password</h2>
+              <button
+                type="button"
+                onClick={closeResetModal}
+                className="p-1 text-[#64748B] hover:text-[#1E293B]"
+                aria-label="Close modal"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleResetUserPassword} className="mt-4 space-y-4">
+              <p className="text-xs text-[#64748B]">
+                Set a new temporary password for{" "}
+                <strong className="text-[#163B65]">{resetTarget.name}</strong> ({resetTarget.email}).
+              </p>
+
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-xs font-semibold text-[#1E293B]">New Password</label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setResetNewPassword(generateStrongPassword());
+                      setShowResetPassword(true);
+                    }}
+                    className="inline-flex items-center gap-1 text-xs font-semibold text-[#2563EB] hover:text-[#1D4ED8]"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    <span>Generate</span>
+                  </button>
+                </div>
+                <div className="relative">
+                  <input
+                    type={showResetPassword ? "text" : "password"}
+                    autoComplete="new-password"
+                    placeholder="Minimum 8 characters"
+                    value={resetNewPassword}
+                    onChange={(e) => setResetNewPassword(e.target.value)}
+                    className="w-full rounded-lg border border-[#E2E8F0] pl-3 pr-10 py-2 text-sm font-mono"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowResetPassword((prev) => !prev)}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-[#64748B] hover:text-[#1E293B]"
+                    aria-label={showResetPassword ? "Hide password" : "Show password"}
+                  >
+                    {showResetPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2.5 pt-2">
+                <button
+                  type="button"
+                  onClick={closeResetModal}
+                  className="rounded-lg border border-[#E2E8F0] px-4 py-2 text-xs font-medium text-[#1E293B]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={resettingPassword}
+                  className="rounded-lg bg-[#2563EB] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-60"
+                >
+                  {resettingPassword ? "Updating..." : "Update Password"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Change Own Admin Password Modal */}
+      {changePwOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#163B65]/30 p-4">
+          <div className="w-full max-w-md bg-white rounded-2xl border border-[#E2E8F0] p-6 shadow-xl">
+            <div className="flex items-center justify-between pb-3 border-b border-[#E2E8F0]">
+              <h2 className="text-base font-bold text-[#163B65]">Change Administrator Password</h2>
+              <button
+                type="button"
+                onClick={closeChangePwModal}
+                className="p-1 text-[#64748B] hover:text-[#1E293B]"
+                aria-label="Close modal"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleChangeOwnPassword} className="mt-4 space-y-4">
+              <div>
+                <label className="block text-xs font-semibold text-[#1E293B] mb-1">
+                  Current Password
+                </label>
+                <input
+                  type="password"
+                  autoComplete="current-password"
+                  value={currentPassword}
+                  onChange={(e) => setCurrentPassword(e.target.value)}
+                  className="w-full rounded-lg border border-[#E2E8F0] px-3 py-2 text-sm"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-[#1E293B] mb-1">
+                  New Password
+                </label>
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  placeholder="Minimum 8 characters"
+                  value={ownNewPassword}
+                  onChange={(e) => setOwnNewPassword(e.target.value)}
+                  className="w-full rounded-lg border border-[#E2E8F0] px-3 py-2 text-sm"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-[#1E293B] mb-1">
+                  Confirm New Password
+                </label>
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  value={ownConfirmPassword}
+                  onChange={(e) => setOwnConfirmPassword(e.target.value)}
+                  className="w-full rounded-lg border border-[#E2E8F0] px-3 py-2 text-sm"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2.5 pt-2">
+                <button
+                  type="button"
+                  onClick={closeChangePwModal}
+                  className="rounded-lg border border-[#E2E8F0] px-4 py-2 text-xs font-medium text-[#1E293B]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={changingOwnPw}
+                  className="rounded-lg bg-[#2563EB] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-60"
+                >
+                  {changingOwnPw ? "Updating..." : "Save Password"}
                 </button>
               </div>
             </form>

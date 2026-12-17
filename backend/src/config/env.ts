@@ -40,3 +40,24 @@ export const env = {
     .map((s) => s.trim())
     .filter(Boolean),
 };
+
+export function getAdminEmail(): string {
+  return (process.env.ADMIN_EMAIL || "").trim().toLowerCase();
+}
+
+export function getAdminPassword(): string {
+  return typeof process.env.ADMIN_PASSWORD === "string" ? process.env.ADMIN_PASSWORD : "";
+}
+
+export function getAdminName(): string {
+  return (process.env.ADMIN_NAME || "").trim() || "System Administrator";
+}
+
+export function isDemoSeedingEnabled(): boolean {
+  return process.env.NODE_ENV !== "production" && process.env.SEED_DEMO_DATA === "true";
+}
+
+export function getDemoUserPassword(): string {
+  return typeof process.env.DEMO_USER_PASSWORD === "string" ? process.env.DEMO_USER_PASSWORD : "";
+}
+

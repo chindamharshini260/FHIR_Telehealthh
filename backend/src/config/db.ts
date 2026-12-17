@@ -1,8 +1,16 @@
 import bcrypt from "bcryptjs";
 import Database from "better-sqlite3";
+import crypto from "crypto";
 import fs from "fs";
 import path from "path";
-import { env } from "./env.js";
+import {
+  env,
+  getAdminEmail,
+  getAdminName,
+  getAdminPassword,
+  getDemoUserPassword,
+  isDemoSeedingEnabled,
+} from "./env.js";
 
 export const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -82,14 +90,135 @@ function ensureColumnIfMissing(
   }
 }
 
+const BASIC_EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+export function syncAdminAccount(db: Database.Database): void {
+  const adminPassword = getAdminPassword();
+  if (!adminPassword) {
+    return;
+  }
+  if (adminPassword.length < 8 || adminPassword.length > 128) {
+    console.warn(
+      "[Database] ADMIN_PASSWORD must be between 8 and 128 characters. Skipping automatic admin synchronization."
+    );
+    return;
+  }
+
+  const configuredEmail = getAdminEmail();
+  const hasValidConfiguredEmail = Boolean(configuredEmail && BASIC_EMAIL_REGEX.test(configuredEmail));
+  if (configuredEmail && !hasValidConfiguredEmail) {
+    console.warn("[Database] ADMIN_EMAIL is not a valid email address; keeping default/existing admin email.");
+  }
+  const adminName = getAdminName();
+  const hasConfiguredName = Boolean((process.env.ADMIN_NAME || "").trim());
+
+  const existingByEmail = hasValidConfiguredEmail
+    ? (db
+        .prepare(
+          "SELECT id, name, email, password_hash, role FROM users WHERE role = 'admin' AND LOWER(email) = LOWER(?) LIMIT 1"
+        )
+        .get(configuredEmail) as
+        | { id: string; name: string; email: string; password_hash: string; role: string }
+        | undefined)
+    : undefined;
+
+  const existingAdmin =
+    existingByEmail ||
+    (db
+      .prepare(
+        "SELECT id, name, email, password_hash, role FROM users WHERE role = 'admin' ORDER BY created_at ASC LIMIT 1"
+      )
+      .get() as
+      | { id: string; name: string; email: string; password_hash: string; role: string }
+      | undefined);
+
+  if (existingAdmin) {
+    const alreadyMatches =
+      typeof existingAdmin.password_hash === "string" &&
+      existingAdmin.password_hash.startsWith("$2") &&
+      bcrypt.compareSync(adminPassword, existingAdmin.password_hash);
+    const nextHash = alreadyMatches
+      ? existingAdmin.password_hash
+      : bcrypt.hashSync(adminPassword, 12);
+    const nextName = hasConfiguredName ? adminName : existingAdmin.name;
+
+    let nextEmail = existingAdmin.email;
+    if (
+      hasValidConfiguredEmail &&
+      configuredEmail.toLowerCase() !== existingAdmin.email.toLowerCase()
+    ) {
+      const collision = db
+        .prepare("SELECT id FROM users WHERE LOWER(email) = LOWER(?) AND id != ? LIMIT 1")
+        .get(configuredEmail, existingAdmin.id);
+      if (!collision) {
+        nextEmail = configuredEmail;
+      } else {
+        console.warn(
+          "[Database] ADMIN_EMAIL matches another existing user; keeping current admin email."
+        );
+      }
+    }
+
+    if (
+      nextHash !== existingAdmin.password_hash ||
+      nextName !== existingAdmin.name ||
+      nextEmail !== existingAdmin.email
+    ) {
+      db.prepare("UPDATE users SET name = ?, email = ?, password_hash = ? WHERE id = ?").run(
+        nextName,
+        nextEmail,
+        nextHash,
+        existingAdmin.id
+      );
+      db.prepare("DELETE FROM password_resets WHERE LOWER(email) = LOWER(?)").run(
+        existingAdmin.email
+      );
+      console.log("[Database] Synchronized administrator account from environment configuration.");
+    }
+    return;
+  }
+
+  const targetEmail = hasValidConfiguredEmail ? configuredEmail : "admin@test.com";
+  const emailOwner = db
+    .prepare("SELECT id, role FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1")
+    .get(targetEmail) as { id: string; role: string } | undefined;
+  if (emailOwner) {
+    console.warn(
+      "[Database] Cannot create administrator account because ADMIN_EMAIL is already assigned to another user."
+    );
+    return;
+  }
+
+  const preferredIdTaken = db.prepare("SELECT id FROM users WHERE id = ? LIMIT 1").get(DEMO_ADMIN_ID);
+  const adminId = preferredIdTaken ? crypto.randomUUID() : DEMO_ADMIN_ID;
+  const passwordHash = bcrypt.hashSync(adminPassword, 12);
+  const now = new Date().toISOString();
+
+  db.prepare(
+    "INSERT INTO users (id, name, email, password_hash, role, created_at) VALUES (?, ?, ?, ?, 'admin', ?)"
+  ).run(adminId, adminName, targetEmail, passwordHash, now);
+  console.log("[Database] Provisioned administrator account from environment configuration.");
+}
+
 function seedInitialData(db: Database.Database): void {
   const countRow = db.prepare("SELECT COUNT(*) AS cnt FROM users").get() as { cnt: number };
   if (countRow.cnt > 0) {
     return;
   }
 
-  const defaultHash = bcrypt.hashSync("password", 10);
-  const doctorTestHash = bcrypt.hashSync("123456", 10);
+  if (!isDemoSeedingEnabled()) {
+    return;
+  }
+
+  const demoPassword = getDemoUserPassword();
+  if (demoPassword.length < 8 || demoPassword.length > 128) {
+    console.warn(
+      "[Database] SEED_DEMO_DATA=true requires DEMO_USER_PASSWORD (8-128 characters). Skipping sample seed."
+    );
+    return;
+  }
+
+  const demoHash = bcrypt.hashSync(demoPassword, 12);
   const now = new Date().toISOString();
   const daysAgo = (days: number) => new Date(Date.now() - 86400000 * days).toISOString();
   const hoursAgo = (hours: number) => new Date(Date.now() - 3600000 * hours).toISOString();
@@ -101,12 +230,11 @@ function seedInitialData(db: Database.Database): void {
       INSERT INTO users (id, name, email, password_hash, role, created_at)
       VALUES (?, ?, ?, ?, ?, ?)
     `);
-    insertUser.run(DEMO_PATIENT_ID, "Demo Patient", "patient@example.com", defaultHash, "patient", now);
-    insertUser.run(DEMO_PATIENT_2_ID, "Rahul Kumar", "rahul@example.com", defaultHash, "patient", now);
-    insertUser.run(DEMO_DOCTOR_ID, "Dr. Sarah Smith", "doctor@example.com", defaultHash, "doctor", now);
-    insertUser.run(DEMO_DOCTOR_2_ID, "Dr. Robert Chen", "chen@example.com", defaultHash, "doctor", now);
-    insertUser.run(DEMO_DOCTOR_3_ID, "Dr. Test Doctor", "doctor@test.com", doctorTestHash, "doctor", now);
-    insertUser.run(DEMO_ADMIN_ID, "System Administrator", "admin@test.com", defaultHash, "admin", now);
+    insertUser.run(DEMO_PATIENT_ID, "Demo Patient", "patient@example.com", demoHash, "patient", now);
+    insertUser.run(DEMO_PATIENT_2_ID, "Rahul Kumar", "rahul@example.com", demoHash, "patient", now);
+    insertUser.run(DEMO_DOCTOR_ID, "Dr. Sarah Smith", "doctor@example.com", demoHash, "doctor", now);
+    insertUser.run(DEMO_DOCTOR_2_ID, "Dr. Robert Chen", "chen@example.com", demoHash, "doctor", now);
+    insertUser.run(DEMO_DOCTOR_3_ID, "Dr. Test Doctor", "doctor@test.com", demoHash, "doctor", now);
 
     const insertProfile = db.prepare(`
       INSERT INTO patient_profiles (
@@ -406,7 +534,7 @@ function seedInitialData(db: Database.Database): void {
   });
 
   tx();
-  console.log("[Database] Initialized clean SQLite database with default clinical seed records.");
+  console.log("[Database] Seeded sample clinical records (SEED_DEMO_DATA enabled).");
 }
 
 export async function initializeDatabase(): Promise<Database.Database> {
@@ -553,7 +681,28 @@ export async function initializeDatabase(): Promise<Database.Database> {
   ensureColumnIfMissing(db, "health_readings", "missing_fields", "TEXT");
   ensureColumnIfMissing(db, "health_readings", "evaluation_source", "TEXT");
 
+  const dupEmailRow = db
+    .prepare(
+      "SELECT COUNT(*) AS cnt FROM (SELECT LOWER(email) FROM users GROUP BY LOWER(email) HAVING COUNT(*) > 1)"
+    )
+    .get() as { cnt: number };
+  if (dupEmailRow.cnt === 0) {
+    db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_lower ON users(LOWER(email))");
+  }
+
+  const adminCountRow = db
+    .prepare("SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin'")
+    .get() as { cnt: number };
+  if (adminCountRow.cnt <= 1) {
+    db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_single_admin ON users(role) WHERE role = 'admin'");
+  } else {
+    console.warn(
+      `[Database] Detected ${adminCountRow.cnt} administrator accounts; skipping single-admin unique index.`
+    );
+  }
+
   seedInitialData(db);
+  syncAdminAccount(db);
 
   dbInstance = db;
   console.log(`[Database] SQLite ready at ${env.databasePath} (uploads: ${env.uploadsDir})`);

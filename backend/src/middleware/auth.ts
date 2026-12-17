@@ -1,32 +1,12 @@
 import crypto from "crypto";
-import fs from "fs";
-import path from "path";
 import type { NextFunction, Request, Response } from "express";
-import { LEGACY_ID_MAP, toValidUuid } from "../config/db.js";
+import { getDb, LEGACY_ID_MAP, toValidUuid } from "../config/db.js";
 import type { UserRole } from "../models/types.js";
+import { resolveEffectiveRole } from "../utils/roleUtils.js";
 
 const SESSION_COOKIE_NAME = "fhir_session";
 const TOKEN_TTL_MS = 1000 * 60 * 60 * 24;
-const SECRET_FILE = path.resolve(process.cwd(), ".auth_secret");
-
-function loadOrCreateDevSecret(): string {
-  if (process.env.AUTH_SECRET) {
-    return process.env.AUTH_SECRET;
-  }
-  try {
-    if (fs.existsSync(SECRET_FILE)) {
-      const existing = fs.readFileSync(SECRET_FILE, "utf8").trim();
-      if (existing.length >= 32) return existing;
-    }
-    const generated = crypto.randomBytes(32).toString("hex");
-    fs.writeFileSync(SECRET_FILE, generated, { mode: 0o600 });
-    return generated;
-  } catch {
-    return crypto.randomBytes(32).toString("hex");
-  }
-}
-
-const RUNTIME_SECRET = loadOrCreateDevSecret();
+const RUNTIME_SECRET = crypto.randomBytes(32).toString("hex");
 
 export interface AuthSessionUser {
   id: string;
@@ -116,7 +96,11 @@ function parseCookies(cookieHeader: string | undefined): Record<string, string> 
     if (idx > 0) {
       const k = part.slice(0, idx).trim();
       const v = part.slice(idx + 1).trim();
-      map[k] = decodeURIComponent(v);
+      try {
+        map[k] = decodeURIComponent(v);
+      } catch {
+        map[k] = v;
+      }
     }
   });
   return map;
@@ -188,13 +172,50 @@ export function requireAuth(req: AuthenticatedRequest, res: Response, next: Next
   const isMutation = ["POST", "PUT", "PATCH", "DELETE"].includes(req.method.toUpperCase());
   if (isMutation && req.authViaCookieOnly) {
     const customHeader = req.headers["x-requested-with"];
-    const origin = req.headers.origin || "";
-    const host = req.headers.host || "";
-    const sameOrigin = origin && host && origin.includes(host);
+    const origin = req.headers.origin;
+    const forwardedHost =
+      typeof req.headers["x-forwarded-host"] === "string"
+        ? req.headers["x-forwarded-host"].split(",")[0].trim().toLowerCase()
+        : "";
+    const host = forwardedHost || (req.headers.host || "").trim().toLowerCase();
+    let sameOrigin = false;
+    if (typeof origin === "string" && origin && host) {
+      try {
+        sameOrigin = new URL(origin).host.toLowerCase() === host;
+      } catch {
+        sameOrigin = false;
+      }
+    }
     if (!customHeader && !sameOrigin) {
       res.status(403).json({ message: "CSRF verification failed" });
       return;
     }
+  }
+
+  try {
+    const db = getDb();
+    const dbUser = db
+      .prepare("SELECT id, name, email, role FROM users WHERE id = ? LIMIT 1")
+      .get(req.authUser.id) as
+      | { id: string; name: string; email: string; role: string }
+      | undefined;
+
+    if (!dbUser) {
+      clearSessionCookie(req, res);
+      res.status(401).json({ message: "Session is no longer valid. Please sign in again." });
+      return;
+    }
+
+    req.authUser = {
+      ...req.authUser,
+      name: dbUser.name,
+      email: dbUser.email,
+      role: resolveEffectiveRole(dbUser.role),
+    };
+  } catch (error) {
+    console.error("Auth session verification error:", error);
+    res.status(500).json({ message: "Unable to verify session" });
+    return;
   }
 
   next();
@@ -252,6 +273,48 @@ export function requirePatientAccess(
       return;
     }
 
+    next();
+  };
+}
+
+interface RateBucket {
+  count: number;
+  resetAt: number;
+}
+
+export function createRateLimiter(keyPrefix: string, windowMs: number, maxRequests: number) {
+  const buckets = new Map<string, RateBucket>();
+
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const now = Date.now();
+    if (buckets.size > 1000) {
+      for (const [k, entry] of buckets.entries()) {
+        if (entry.resetAt <= now) {
+          buckets.delete(k);
+        }
+      }
+    }
+
+    const clientIp = req.ip || req.socket.remoteAddress || "unknown";
+    const key = `${keyPrefix}:${clientIp}`;
+    const existing = buckets.get(key);
+
+    if (!existing || existing.resetAt <= now) {
+      buckets.set(key, { count: 1, resetAt: now + windowMs });
+      next();
+      return;
+    }
+
+    if (existing.count >= maxRequests) {
+      const retryAfterSec = Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
+      res.setHeader("Retry-After", String(retryAfterSec));
+      res.status(429).json({
+        message: "Too many requests. Please wait a moment and try again.",
+      });
+      return;
+    }
+
+    existing.count += 1;
     next();
   };
 }

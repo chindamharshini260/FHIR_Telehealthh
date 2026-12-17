@@ -19,6 +19,10 @@ services:
         value: /var/data/uploads
       - key: AUTH_SECRET
         generateValue: true
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
       - key: FLASK_URL
         fromService:
           type: web

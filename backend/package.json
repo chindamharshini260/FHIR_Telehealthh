@@ -8,6 +8,7 @@
     "start": "tsx src/server.ts",
     "build": "tsc",
     "migrate:pg-to-sqlite": "tsx src/scripts/migratePgToSqlite.ts",
+    "admin:reset-password": "tsx src/scripts/resetAdminPassword.ts",
     "lint": "tsc --noEmit"
   },
   "dependencies": {

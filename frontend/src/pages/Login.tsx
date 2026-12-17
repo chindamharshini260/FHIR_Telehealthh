@@ -1,7 +1,7 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
-import { useNavigate, useSearchParams } from "react-router-dom";
-import { ArrowLeft, Eye, EyeOff, Lock, Mail, ShieldCheck } from "lucide-react";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
+import { ArrowLeft, Eye, EyeOff, Lock, Mail, ShieldCheck, User } from "lucide-react";
 import loginVisual from "../assets/images/telehealth_login_visual_1796460353244.jpg";
 import { BrandLogo } from "../components/BrandLogo";
 import { useAuth } from "../context/AuthContext";
@@ -9,13 +9,15 @@ import { useToast } from "../context/ToastContext";
 import { getRoleHomeRoute } from "../utils/clinical";
 import { apiFetch, parseJsonResponse } from "../services/api";
 
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
 function Login() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const { setSession } = useAuth();
   const { showToast } = useToast();
 
-  const portalHint = searchParams.get("role") || "";
+  const portalHint = (searchParams.get("role") || "").toLowerCase().trim();
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -23,15 +25,63 @@ function Login() {
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
 
-  // 2-step Forgot password flow
+  // First-run administrator setup (shown only on /login?role=admin when no admin is configured)
+  const [checkingAdminSetup, setCheckingAdminSetup] = useState(false);
+  const [adminSetupRequired, setAdminSetupRequired] = useState(false);
+  const [setupName, setSetupName] = useState("System Administrator");
+  const [setupEmail, setSetupEmail] = useState("");
+  const [setupPassword, setSetupPassword] = useState("");
+  const [setupConfirmPassword, setSetupConfirmPassword] = useState("");
+  const [settingUpAdmin, setSettingUpAdmin] = useState(false);
+
+  // 2-step Forgot password flow (patients and doctors)
   const [forgotMode, setForgotMode] = useState(false);
   const [resetEmail, setResetEmail] = useState("");
   const [resetCodeSent, setResetCodeSent] = useState(false);
-  const [devResetHint, setDevResetHint] = useState("");
+  const [resetStatusMessage, setResetStatusMessage] = useState("");
   const [resetCode, setResetCode] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmNewPassword, setConfirmNewPassword] = useState("");
   const [resetting, setResetting] = useState(false);
+
+  useEffect(() => {
+    setErrorMessage("");
+    setForgotMode(false);
+    setResetCodeSent(false);
+    setResetStatusMessage("");
+
+    if (portalHint !== "admin") {
+      setAdminSetupRequired(false);
+      setCheckingAdminSetup(false);
+      return;
+    }
+
+    let cancelled = false;
+    setCheckingAdminSetup(true);
+    apiFetch("/api/auth/admin/status")
+      .then(async (res) => {
+        if (!res.ok) return null;
+        return parseJsonResponse(res);
+      })
+      .then((data) => {
+        if (cancelled || !data) return;
+        const required = Boolean(data.setupRequired);
+        setAdminSetupRequired(required);
+        if (required && typeof data.defaultEmail === "string" && data.defaultEmail) {
+          setSetupEmail(data.defaultEmail);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setAdminSetupRequired(false);
+      })
+      .finally(() => {
+        if (!cancelled) setCheckingAdminSetup(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [portalHint]);
 
   const portalLabel =
     portalHint === "doctor"
@@ -41,6 +91,24 @@ function Login() {
       : portalHint === "patient"
       ? "Patient Portal"
       : "Secure Healthcare Sign In";
+
+  const headingText =
+    portalHint === "doctor"
+      ? "Doctor Sign In"
+      : portalHint === "admin"
+      ? "Administrator Sign In"
+      : portalHint === "patient"
+      ? "Patient Sign In"
+      : "Sign in";
+
+  const subtitleText =
+    portalHint === "doctor"
+      ? "Sign in with your administrator-issued clinician credentials."
+      : portalHint === "admin"
+      ? "Sign in to manage clinician accounts and platform access."
+      : portalHint === "patient"
+      ? "Enter your credentials to view vitals, risk insights, and appointments."
+      : "Enter your credentials to access your healthcare dashboard.";
 
   const handleLogin = async (e: FormEvent) => {
     e.preventDefault();
@@ -80,11 +148,66 @@ function Login() {
     }
   };
 
+  const handleAdminSetup = async (e: FormEvent) => {
+    e.preventDefault();
+    setErrorMessage("");
+
+    const cleanName = setupName.trim();
+    const cleanEmail = setupEmail.trim().toLowerCase();
+
+    if (cleanName.length < 2) {
+      setErrorMessage("Please enter the administrator's full name (at least 2 characters).");
+      return;
+    }
+    if (!EMAIL_REGEX.test(cleanEmail)) {
+      setErrorMessage("Please enter a valid email address.");
+      return;
+    }
+    if (setupPassword.length < 8) {
+      setErrorMessage("Password must be at least 8 characters.");
+      return;
+    }
+    if (setupPassword !== setupConfirmPassword) {
+      setErrorMessage("Passwords do not match.");
+      return;
+    }
+
+    setSettingUpAdmin(true);
+    try {
+      const response = await apiFetch("/api/auth/admin/setup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: cleanName,
+          email: cleanEmail,
+          password: setupPassword,
+        }),
+      });
+      const data = await parseJsonResponse(response);
+      if (!response.ok) {
+        setErrorMessage(data.message || "Unable to complete administrator setup.");
+        if (response.status === 409 || response.status === 403) {
+          setAdminSetupRequired(false);
+        }
+        return;
+      }
+
+      setSession(data.user, data.token || null, true);
+      showToast("Administrator account configured.", "success");
+      navigate("/admin");
+    } catch {
+      setErrorMessage("Unable to connect to authentication server.");
+    } finally {
+      setSettingUpAdmin(false);
+    }
+  };
+
   const handleRequestCode = async (e: FormEvent) => {
     e.preventDefault();
     setErrorMessage("");
-    if (!resetEmail.trim()) {
-      setErrorMessage("Enter your registered account email.");
+    const cleanEmail = resetEmail.trim();
+    if (!EMAIL_REGEX.test(cleanEmail)) {
+      setErrorMessage("Enter a valid registered account email.");
       return;
     }
 
@@ -93,16 +216,19 @@ function Login() {
       const response = await apiFetch("/api/auth/forgot-password", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: resetEmail.trim() }),
+        body: JSON.stringify({ email: cleanEmail }),
       });
       const data = await parseJsonResponse(response);
       if (!response.ok) {
-        setErrorMessage(data.message || "Unable to issue verification code.");
+        setErrorMessage(data.message || "Unable to initiate password reset.");
         return;
       }
       setResetCodeSent(true);
-      setDevResetHint(data.devResetCode || "");
-      showToast(data.message || "Verification code sent.", "info");
+      setResetStatusMessage(
+        data.message ||
+          "If an eligible account matches that email and email delivery is configured, a verification code has been issued."
+      );
+      showToast("Password reset request submitted.", "info");
     } catch {
       setErrorMessage("Unable to reach server.");
     } finally {
@@ -116,6 +242,10 @@ function Login() {
 
     if (!resetEmail.trim() || !resetCode.trim() || !newPassword) {
       setErrorMessage("Enter your email, verification code, and new password.");
+      return;
+    }
+    if (newPassword.length < 8) {
+      setErrorMessage("New password must be at least 8 characters.");
       return;
     }
     if (newPassword !== confirmNewPassword) {
@@ -145,7 +275,7 @@ function Login() {
       setEmail(resetEmail.trim());
       setPassword("");
       setResetCode("");
-      setDevResetHint("");
+      setResetStatusMessage("");
       setResetCodeSent(false);
       setNewPassword("");
       setConfirmNewPassword("");
@@ -215,13 +345,141 @@ function Login() {
 
           {/* Right Form Panel */}
           <div className="p-8 sm:p-10 flex flex-col justify-center">
-            {!forgotMode ? (
+            {checkingAdminSetup ? (
+              <div className="space-y-4">
+                <div className="h-7 w-48 rounded bg-[#F1F5F9] animate-pulse" />
+                <div className="h-4 w-72 rounded bg-[#F1F5F9] animate-pulse" />
+                <div className="h-11 w-full rounded-lg bg-[#F1F5F9] animate-pulse mt-6" />
+                <div className="h-11 w-full rounded-lg bg-[#F1F5F9] animate-pulse" />
+              </div>
+            ) : portalHint === "admin" && adminSetupRequired ? (
               <>
                 <div>
-                  <h2 className="text-2xl font-bold text-[#163B65]">Sign in</h2>
+                  <h2 className="text-2xl font-bold text-[#163B65]">Initialize Administrator</h2>
                   <p className="mt-1 text-sm text-[#64748B]">
-                    Enter your credentials to access your healthcare dashboard.
+                    No administrator account is configured yet. Create the single platform administrator account below.
                   </p>
+                </div>
+
+                <form onSubmit={handleAdminSetup} className="mt-6 space-y-4">
+                  <div>
+                    <label
+                      htmlFor="setup-admin-name"
+                      className="block text-sm font-medium text-[#1E293B] mb-1.5"
+                    >
+                      Full Name
+                    </label>
+                    <div className="relative">
+                      <User className="h-4 w-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        id="setup-admin-name"
+                        type="text"
+                        value={setupName}
+                        onChange={(e) => setSetupName(e.target.value)}
+                        className="w-full rounded-lg border border-[#E2E8F0] bg-white pl-10 pr-3.5 py-2.5 text-sm text-[#1E293B] focus:outline-none focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/15"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="setup-admin-email"
+                      className="block text-sm font-medium text-[#1E293B] mb-1.5"
+                    >
+                      Administrator Email
+                    </label>
+                    <div className="relative">
+                      <Mail className="h-4 w-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        id="setup-admin-email"
+                        type="email"
+                        autoComplete="email"
+                        placeholder="admin@hospital.org"
+                        value={setupEmail}
+                        onChange={(e) => setSetupEmail(e.target.value)}
+                        className="w-full rounded-lg border border-[#E2E8F0] bg-white pl-10 pr-3.5 py-2.5 text-sm text-[#1E293B] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/15"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="setup-admin-password"
+                      className="block text-sm font-medium text-[#1E293B] mb-1.5"
+                    >
+                      Password
+                    </label>
+                    <div className="relative">
+                      <Lock className="h-4 w-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        id="setup-admin-password"
+                        type={showPassword ? "text" : "password"}
+                        autoComplete="new-password"
+                        placeholder="Create a strong password (min 8 chars)"
+                        value={setupPassword}
+                        onChange={(e) => setSetupPassword(e.target.value)}
+                        className="w-full rounded-lg border border-[#E2E8F0] bg-white pl-10 pr-11 py-2.5 text-sm text-[#1E293B] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/15"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword((prev) => !prev)}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 text-[#64748B] hover:text-[#1E293B] rounded"
+                        aria-label={showPassword ? "Hide password" : "Show password"}
+                      >
+                        {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="setup-admin-confirm"
+                      className="block text-sm font-medium text-[#1E293B] mb-1.5"
+                    >
+                      Confirm Password
+                    </label>
+                    <div className="relative">
+                      <Lock className="h-4 w-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        id="setup-admin-confirm"
+                        type={showPassword ? "text" : "password"}
+                        autoComplete="new-password"
+                        placeholder="Re-enter password"
+                        value={setupConfirmPassword}
+                        onChange={(e) => setSetupConfirmPassword(e.target.value)}
+                        className="w-full rounded-lg border border-[#E2E8F0] bg-white pl-10 pr-3.5 py-2.5 text-sm text-[#1E293B] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/15"
+                      />
+                    </div>
+                  </div>
+
+                  {errorMessage && (
+                    <div
+                      role="alert"
+                      className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3.5 py-2.5 text-xs font-medium text-[#DC2626]"
+                    >
+                      {errorMessage}
+                    </div>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={settingUpAdmin}
+                    className="w-full rounded-lg bg-[#2563EB] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-60 transition-colors"
+                  >
+                    {settingUpAdmin ? "Configuring..." : "Create Administrator Account"}
+                  </button>
+                </form>
+
+                <p className="mt-4 text-xs text-[#64748B] leading-relaxed">
+                  You can also set <span className="font-mono">ADMIN_EMAIL</span> and{" "}
+                  <span className="font-mono">ADMIN_PASSWORD</span> in your environment configuration and restart the server.
+                </p>
+              </>
+            ) : !forgotMode ? (
+              <>
+                <div>
+                  <h2 className="text-2xl font-bold text-[#163B65]">{headingText}</h2>
+                  <p className="mt-1 text-sm text-[#64748B]">{subtitleText}</p>
                 </div>
 
                 <form onSubmit={handleLogin} className="mt-6 space-y-5">
@@ -260,7 +518,7 @@ function Login() {
                           setErrorMessage("");
                           setResetEmail(email);
                           setResetCodeSent(false);
-                          setDevResetHint("");
+                          setResetStatusMessage("");
                           setResetCode("");
                           setForgotMode(true);
                         }}
@@ -313,23 +571,73 @@ function Login() {
                   </button>
                 </form>
 
-                <div className="mt-7 pt-6 border-t border-[#E2E8F0] flex items-center justify-between gap-4 text-sm">
-                  <span className="text-[#64748B]">New patient?</span>
-                  <button
-                    type="button"
-                    onClick={() => navigate("/signup")}
-                    className="font-semibold text-[#2563EB] hover:text-[#1D4ED8]"
-                  >
-                    Create Patient Account
-                  </button>
+                {portalHint === "doctor" && (
+                  <p className="mt-4 text-xs text-[#64748B] leading-relaxed">
+                    Doctor accounts are created only by a platform administrator. Contact your administrator if you need clinician access.
+                  </p>
+                )}
+
+                {portalHint !== "admin" ? (
+                  <div className="mt-6 pt-6 border-t border-[#E2E8F0] flex items-center justify-between gap-4 text-sm">
+                    <span className="text-[#64748B]">New patient?</span>
+                    <Link
+                      to="/signup"
+                      className="font-semibold text-[#2563EB] hover:text-[#1D4ED8]"
+                    >
+                      Create Patient Account
+                    </Link>
+                  </div>
+                ) : (
+                  <div className="mt-6 pt-6 border-t border-[#E2E8F0] text-xs text-[#64748B]">
+                    Looking to register as a patient?{" "}
+                    <Link
+                      to="/signup"
+                      className="font-semibold text-[#2563EB] hover:text-[#1D4ED8]"
+                    >
+                      Create Patient Account
+                    </Link>
+                  </div>
+                )}
+              </>
+            ) : portalHint === "admin" ? (
+              <>
+                <div>
+                  <h2 className="text-2xl font-bold text-[#163B65]">Administrator password recovery</h2>
+                  <p className="mt-2 text-sm text-[#64748B] leading-relaxed">
+                    For security, administrator passwords cannot be reset through the sign-in form.
+                  </p>
                 </div>
+
+                <div className="mt-5 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-4 space-y-3 text-xs text-[#1E293B] leading-relaxed">
+                  <p>
+                    <strong className="text-[#163B65]">Option 1 — Environment variable:</strong> Set{" "}
+                    <span className="font-mono">ADMIN_PASSWORD</span> (and optionally{" "}
+                    <span className="font-mono">ADMIN_EMAIL</span>) in your deployment environment or local{" "}
+                    <span className="font-mono">.env</span> file, then restart the server.
+                  </p>
+                  <p>
+                    <strong className="text-[#163B65]">Option 2 — Reset command:</strong> Run{" "}
+                    <span className="font-mono">npm run admin:reset-password</span> on the server or your local machine to securely set a new password without creating a duplicate account.
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setErrorMessage("");
+                    setForgotMode(false);
+                  }}
+                  className="mt-6 w-full rounded-lg border border-[#E2E8F0] bg-white px-4 py-2.5 text-sm font-medium text-[#1E293B] hover:bg-[#F8FAFC]"
+                >
+                  Back to Sign In
+                </button>
               </>
             ) : !resetCodeSent ? (
               <>
                 <div>
                   <h2 className="text-2xl font-bold text-[#163B65]">Reset password</h2>
                   <p className="mt-1 text-sm text-[#64748B]">
-                    Enter your registered email to receive a 6-digit verification code.
+                    Enter your registered email to request a verification code. If email delivery is not configured, ask a platform administrator to reset your password.
                   </p>
                 </div>
 
@@ -366,7 +674,7 @@ function Login() {
                       disabled={resetting}
                       className="flex-1 rounded-lg bg-[#2563EB] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-60 transition-colors"
                     >
-                      {resetting ? "Sending..." : "Send Verification Code"}
+                      {resetting ? "Submitting..." : "Send Verification Code"}
                     </button>
                     <button
                       type="button"
@@ -386,14 +694,14 @@ function Login() {
                 <div>
                   <h2 className="text-2xl font-bold text-[#163B65]">Verify &amp; update</h2>
                   <p className="mt-1 text-sm text-[#64748B]">
-                    Enter the verification code issued for <span className="font-medium text-[#163B65]">{resetEmail}</span>.
+                    Enter the verification code sent for{" "}
+                    <span className="font-medium text-[#163B65]">{resetEmail}</span>.
                   </p>
                 </div>
 
-                {devResetHint && (
-                  <div className="mt-4 rounded-lg border border-[#BFDBFE] bg-[#EFF6FF] px-3.5 py-2.5 text-xs text-[#163B65]">
-                    Development preview verification code:{" "}
-                    <strong className="font-mono">{devResetHint}</strong>
+                {resetStatusMessage && (
+                  <div className="mt-4 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3.5 py-2.5 text-xs text-[#475569] leading-relaxed">
+                    {resetStatusMessage}
                   </div>
                 )}
 
@@ -425,7 +733,7 @@ function Login() {
                     <input
                       id="reset-new-password"
                       type={showPassword ? "text" : "password"}
-                      placeholder="Enter new password"
+                      placeholder="Enter new password (min 8 chars)"
                       value={newPassword}
                       onChange={(e) => setNewPassword(e.target.value)}
                       className="w-full rounded-lg border border-[#E2E8F0] bg-white px-3.5 py-2.5 text-sm text-[#1E293B] focus:outline-none focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/15"

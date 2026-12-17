@@ -1,5 +1,5 @@
 import axios from "axios";
-import { spawn, type ChildProcess } from "child_process";
+import { spawn, spawnSync, type ChildProcess } from "child_process";
 import express from "express";
 import fs from "fs";
 import path from "path";
@@ -38,8 +38,9 @@ async function waitForMlHealth(baseUrl: string, attempts = 15, delayMs = 200): P
   return false;
 }
 
-function resolvePythonBinary(): string {
-  if (process.env.PYTHON_BIN) return process.env.PYTHON_BIN;
+function getPythonCandidates(): string[] {
+  const candidates: string[] = [];
+  if (process.env.PYTHON_BIN) candidates.push(process.env.PYTHON_BIN);
   const venvCandidates =
     process.platform === "win32"
       ? [
@@ -53,9 +54,47 @@ function resolvePythonBinary(): string {
           path.resolve(__dirname, "venv", "bin", "python"),
         ];
   for (const candidate of venvCandidates) {
-    if (fs.existsSync(candidate)) return candidate;
+    if (fs.existsSync(candidate)) candidates.push(candidate);
   }
-  return process.platform === "win32" ? "python" : "python3";
+  candidates.push(process.platform === "win32" ? "python" : "python3");
+  return Array.from(new Set(candidates));
+}
+
+function findMissingPythonModules(pythonBin: string, modules: string[]): string[] | null {
+  const script =
+    "import importlib.util, json, sys; " +
+    `mods = ${JSON.stringify(modules)}; ` +
+    "print(json.dumps([m for m in mods if importlib.util.find_spec(m) is None]))";
+  const result = spawnSync(pythonBin, ["-c", script], {
+    encoding: "utf8",
+    timeout: 5000,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  if (result.error || result.status !== 0) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse((result.stdout || "").trim());
+    return Array.isArray(parsed) ? parsed.map(String) : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolvePythonWithDeps(requiredModules: string[]): {
+  pythonBin: string | null;
+  missing: string[] | null;
+} {
+  let lastMissing: string[] | null = null;
+  for (const candidate of getPythonCandidates()) {
+    const missing = findMissingPythonModules(candidate, requiredModules);
+    if (missing === null) continue;
+    if (missing.length === 0) {
+      return { pythonBin: candidate, missing: [] };
+    }
+    lastMissing = missing;
+  }
+  return { pythonBin: null, missing: lastMissing };
 }
 
 async function ensurePythonMlService(): Promise<void> {
@@ -74,11 +113,30 @@ async function ensurePythonMlService(): Promise<void> {
 
   const mlScript = path.resolve(__dirname, "ml-services", "app.py");
   if (!fs.existsSync(mlScript)) {
-    console.warn(`[ML Service] Missing ${mlScript}; Node calibrated fallback active.`);
+    console.log(`[ML Service] Missing ${mlScript}; Node calibrated fallback active.`);
     return;
   }
 
-  const pythonBin = resolvePythonBinary();
+  const registryPath = path.resolve(__dirname, "ml-services", "models", "model_registry.json");
+  const needsTraining = !fs.existsSync(registryPath);
+  const requiredModules = needsTraining
+    ? ["joblib", "numpy", "pandas", "sklearn", "matplotlib"]
+    : ["joblib", "numpy", "pandas", "sklearn"];
+
+  const { pythonBin, missing } = resolvePythonWithDeps(requiredModules);
+  if (!pythonBin) {
+    const detail =
+      missing && missing.length > 0
+        ? `missing Python package(s): ${missing.join(", ")}`
+        : "Python 3 interpreter not available";
+    console.log(
+      `[ML Service] Skipping local Python microservice (${detail}). ` +
+        "Install with `pip install -r ml-services/requirements.txt` to enable all 8 .joblib models; " +
+        "Node calibrated fallback is active."
+    );
+    return;
+  }
+
   mlChild = spawn(pythonBin, [mlScript], {
     cwd: path.resolve(__dirname, "ml-services"),
     env: {

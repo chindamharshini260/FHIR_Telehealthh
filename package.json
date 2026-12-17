@@ -8,6 +8,7 @@
     "preview": "vite preview --config frontend/vite.config.ts",
     "start": "tsx server.ts",
     "migrate:pg-to-sqlite": "tsx backend/src/scripts/migratePgToSqlite.ts",
+    "admin:reset-password": "tsx backend/src/scripts/resetAdminPassword.ts",
     "lint": "npm --prefix frontend run lint && npm --prefix backend run lint"
   },
   "trustedDependencies": [

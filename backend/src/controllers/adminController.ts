@@ -4,6 +4,15 @@ import type { Request, Response } from "express";
 import { getDb, normalizePatientIdForQuery, runInTransaction } from "../config/db.js";
 import type { AuthenticatedRequest } from "../middleware/auth.js";
 import type { NotificationItem } from "../models/types.js";
+import { resolveEffectiveRole } from "../utils/roleUtils.js";
+
+const BCRYPT_ROUNDS = 12;
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function isUniqueConstraintError(error: unknown): boolean {
+  const code = (error as { code?: string } | null)?.code || "";
+  return code.startsWith("SQLITE_CONSTRAINT_UNIQUE") || code === "SQLITE_CONSTRAINT";
+}
 
 export function getHealth(_req: Request, res: Response) {
   try {
@@ -53,21 +62,45 @@ export async function getAdminUsers(_req: AuthenticatedRequest, res: Response) {
 
 export async function createAdminUser(req: AuthenticatedRequest, res: Response) {
   try {
-    const { name, email, password, role } = req.body;
-    if (!name || !email || !role) {
-      return res.status(400).json({ message: "Name, email, and role are required" });
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    const { name, email, password, role } = body;
+
+    if (
+      typeof name !== "string" ||
+      typeof email !== "string" ||
+      typeof password !== "string" ||
+      typeof role !== "string"
+    ) {
+      return res
+        .status(400)
+        .json({ message: "Name, email, password, and role are required" });
     }
+
+    const normalizedRole = role.trim().toLowerCase();
     const validRoles = ["patient", "doctor", "admin"];
-    if (!validRoles.includes(role)) {
+    if (!validRoles.includes(normalizedRole)) {
       return res
         .status(400)
         .json({ message: "Invalid user role. Allowed roles: patient, doctor, admin." });
     }
 
-    const cleanName = String(name).trim();
-    const cleanEmail = String(email).trim().toLowerCase();
-    const db = getDb();
+    const cleanName = name.trim();
+    const cleanEmail = email.trim().toLowerCase();
 
+    if (cleanName.length < 2 || cleanName.length > 120) {
+      return res.status(400).json({ message: "Full name must be between 2 and 120 characters" });
+    }
+    if (!cleanEmail || cleanEmail.length > 254 || !EMAIL_REGEX.test(cleanEmail)) {
+      return res.status(400).json({ message: "Please enter a valid email address" });
+    }
+    if (password.length < 8) {
+      return res.status(400).json({ message: "Password must be at least 8 characters" });
+    }
+    if (password.length > 128) {
+      return res.status(400).json({ message: "Password must be 128 characters or fewer" });
+    }
+
+    const db = getDb();
     const existing = db
       .prepare("SELECT id FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1")
       .get(cleanEmail);
@@ -75,18 +108,39 @@ export async function createAdminUser(req: AuthenticatedRequest, res: Response) 
       return res.status(409).json({ message: "Email already exists" });
     }
 
-    const passwordHash = await bcrypt.hash(password || "password", 10);
+    if (normalizedRole === "admin") {
+      const existingAdmin = db
+        .prepare("SELECT id FROM users WHERE role = 'admin' LIMIT 1")
+        .get();
+      if (existingAdmin) {
+        return res.status(409).json({
+          message:
+            "An administrator account already exists. Duplicate administrator accounts are not allowed.",
+        });
+      }
+    }
+
+    const passwordHash = await bcrypt.hash(password, BCRYPT_ROUNDS);
     const userId = crypto.randomUUID();
     const now = new Date().toISOString();
 
-    runInTransaction((txDb) => {
+    const conflict = runInTransaction((txDb) => {
+      if (normalizedRole === "admin") {
+        const adminRow = txDb
+          .prepare("SELECT id FROM users WHERE role = 'admin' LIMIT 1")
+          .get();
+        if (adminRow) {
+          return "admin_exists" as const;
+        }
+      }
+
       txDb
         .prepare(
           "INSERT INTO users (id, name, email, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?, ?)"
         )
-        .run(userId, cleanName, cleanEmail, passwordHash, role, now);
+        .run(userId, cleanName, cleanEmail, passwordHash, normalizedRole, now);
 
-      if (role === "patient") {
+      if (normalizedRole === "patient") {
         txDb
           .prepare(
             `INSERT INTO patient_profiles (
@@ -96,18 +150,76 @@ export async function createAdminUser(req: AuthenticatedRequest, res: Response) 
           )
           .run(userId, now);
       }
+
+      return null;
     });
+
+    if (conflict === "admin_exists") {
+      return res.status(409).json({
+        message:
+          "An administrator account already exists. Duplicate administrator accounts are not allowed.",
+      });
+    }
 
     return res.status(201).json({
       id: userId,
       name: cleanName,
       email: cleanEmail,
-      role,
+      role: normalizedRole,
       created_at: now,
     });
   } catch (error) {
+    if (isUniqueConstraintError(error)) {
+      return res.status(409).json({
+        message: "Email already exists or an administrator account is already configured.",
+      });
+    }
     console.error("Admin create user error:", error);
     return res.status(500).json({ message: "Failed to create user" });
+  }
+}
+
+export async function resetUserPasswordByAdmin(req: AuthenticatedRequest, res: Response) {
+  try {
+    const targetId = typeof req.params.id === "string" ? req.params.id.trim() : "";
+    const newPassword = req.body?.newPassword;
+
+    if (!targetId) {
+      return res.status(400).json({ message: "User ID is required" });
+    }
+    if (typeof newPassword !== "string" || newPassword.length < 8) {
+      return res.status(400).json({ message: "New password must be at least 8 characters" });
+    }
+    if (newPassword.length > 128) {
+      return res.status(400).json({ message: "New password must be 128 characters or fewer" });
+    }
+
+    const db = getDb();
+    const target = db
+      .prepare("SELECT id, email, role FROM users WHERE id = ? LIMIT 1")
+      .get(targetId) as { id: string; email: string; role: string } | undefined;
+
+    if (!target) {
+      return res.status(404).json({ message: "User account not found" });
+    }
+
+    if (resolveEffectiveRole(target.role) === "admin") {
+      return res.status(403).json({
+        message:
+          "Administrator passwords cannot be reset via this endpoint. Use Change Password, ADMIN_PASSWORD, or the admin:reset-password script.",
+      });
+    }
+
+    const passwordHash = await bcrypt.hash(newPassword, BCRYPT_ROUNDS);
+    runInTransaction((txDb) => {
+      txDb.prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(passwordHash, target.id);
+      txDb.prepare("DELETE FROM password_resets WHERE LOWER(email) = LOWER(?)").run(target.email);
+    });
+
+    return res.json({ message: "Password updated successfully." });
+  } catch (error) {
+    console.error("Admin reset user password error:", error);
+    return res.status(500).json({ message: "Failed to reset password" });
   }
 }
 
