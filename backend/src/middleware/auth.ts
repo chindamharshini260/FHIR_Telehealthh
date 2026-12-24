@@ -1,6 +1,11 @@
 import crypto from "crypto";
 import type { NextFunction, Request, Response } from "express";
-import { getDb, LEGACY_ID_MAP, toValidUuid } from "../config/db.js";
+import {
+  DatabaseNotConfiguredError,
+  LEGACY_ID_MAP,
+  queryOne,
+  toValidUuid,
+} from "../config/db.js";
 import type { UserRole } from "../models/types.js";
 import { resolveEffectiveRole } from "../utils/roleUtils.js";
 
@@ -164,7 +169,11 @@ export function attachRequestRole(req: AuthenticatedRequest, _res: Response, nex
   next();
 }
 
-export function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+export async function requireAuth(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
   if (!req.authUser) {
     res.status(401).json({ message: "Authentication required. Please sign in." });
     return;
@@ -194,12 +203,12 @@ export function requireAuth(req: AuthenticatedRequest, res: Response, next: Next
   }
 
   try {
-    const db = getDb();
-    const dbUser = db
-      .prepare("SELECT id, name, email, role FROM users WHERE id = ? LIMIT 1")
-      .get(req.authUser.id) as
-      | { id: string; name: string; email: string; role: string }
-      | undefined;
+    const dbUser = await queryOne<{
+      id: string;
+      name: string;
+      email: string;
+      role: string;
+    }>("SELECT id, name, email, role FROM public.users WHERE id = $1 LIMIT 1", [req.authUser.id]);
 
     if (!dbUser) {
       clearSessionCookie(req, res);
@@ -214,6 +223,10 @@ export function requireAuth(req: AuthenticatedRequest, res: Response, next: Next
       role: resolveEffectiveRole(dbUser.role),
     };
   } catch (error) {
+    if (error instanceof DatabaseNotConfiguredError) {
+      res.status(503).json({ message: error.message });
+      return;
+    }
     console.error("Auth session verification error:", error);
     res.status(500).json({ message: "Unable to verify session" });
     return;

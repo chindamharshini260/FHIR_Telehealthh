@@ -1,7 +1,13 @@
 import bcrypt from "bcryptjs";
 import crypto from "crypto";
 import readline from "readline";
-import { closeDatabase, DEMO_ADMIN_ID, initializeDatabase, runInTransaction } from "../config/db.js";
+import {
+  closeDatabase,
+  DEMO_ADMIN_ID,
+  initializeDatabase,
+  queryOne,
+  withTransaction,
+} from "../config/db.js";
 import { getAdminEmail, getAdminName, getAdminPassword } from "../config/env.js";
 
 const BCRYPT_ROUNDS = 12;
@@ -73,7 +79,6 @@ function promptPassword(question: string): Promise<string> {
 async function main() {
   let dbInitialized = false;
   try {
-    // Capture env values before initializeDatabase so validation errors are reported clearly
     const envPassword = getAdminPassword();
     const envEmail = getAdminEmail();
     const envName = (process.env.ADMIN_NAME || "").trim();
@@ -84,14 +89,19 @@ async function main() {
       return;
     }
 
-    const db = await initializeDatabase();
+    const pool = await initializeDatabase();
+    if (!pool) {
+      console.error(
+        "Error: Unable to connect to Supabase PostgreSQL. Set DATABASE_URL in .env or backend/.env first."
+      );
+      process.exitCode = 1;
+      return;
+    }
     dbInitialized = true;
 
-    const existingAdmin = db
-      .prepare(
-        "SELECT id, name, email FROM users WHERE role = 'admin' ORDER BY created_at ASC LIMIT 1"
-      )
-      .get() as { id: string; name: string; email: string } | undefined;
+    const existingAdmin = await queryOne<{ id: string; name: string; email: string }>(
+      "SELECT id, name, email FROM public.users WHERE role = 'admin' ORDER BY created_at ASC LIMIT 1"
+    );
 
     let targetEmail = envEmail;
     if (!targetEmail) {
@@ -145,25 +155,33 @@ async function main() {
     const passwordHash = await bcrypt.hash(nextPassword, BCRYPT_ROUNDS);
     const now = new Date().toISOString();
 
-    const result = runInTransaction((txDb) => {
-      const adminRow = txDb
-        .prepare("SELECT id, name, email FROM users WHERE role = 'admin' ORDER BY created_at ASC LIMIT 1")
-        .get() as { id: string; name: string; email: string } | undefined;
+    const result = await withTransaction(async (client) => {
+      const adminRes = await client.query<{ id: string; name: string; email: string }>(
+        "SELECT id, name, email FROM public.users WHERE role = 'admin' ORDER BY created_at ASC LIMIT 1"
+      );
+      const adminRow = adminRes.rows[0];
 
-      const collision = txDb
-        .prepare("SELECT id, role FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1")
-        .get(targetEmail) as { id: string; role: string } | undefined;
+      const collisionRes = await client.query<{ id: string; role: string }>(
+        "SELECT id, role FROM public.users WHERE LOWER(email) = LOWER($1) LIMIT 1",
+        [targetEmail]
+      );
+      const collision = collisionRes.rows[0];
 
       if (adminRow) {
         if (collision && collision.id !== adminRow.id) {
           throw new Error(`Email ${targetEmail} is already used by another account.`);
         }
         const nextName = envName || adminRow.name;
-        txDb
-          .prepare("UPDATE users SET name = ?, email = ?, password_hash = ? WHERE id = ?")
-          .run(nextName, targetEmail, passwordHash, adminRow.id);
-        txDb.prepare("DELETE FROM password_resets WHERE LOWER(email) = LOWER(?)").run(adminRow.email);
-        txDb.prepare("DELETE FROM password_resets WHERE LOWER(email) = LOWER(?)").run(targetEmail);
+        await client.query(
+          "UPDATE public.users SET name = $1, email = $2, password_hash = $3 WHERE id = $4",
+          [nextName, targetEmail, passwordHash, adminRow.id]
+        );
+        await client.query("DELETE FROM public.password_resets WHERE LOWER(email) = LOWER($1)", [
+          adminRow.email,
+        ]);
+        await client.query("DELETE FROM public.password_resets WHERE LOWER(email) = LOWER($1)", [
+          targetEmail,
+        ]);
         return { action: "updated" as const, email: targetEmail };
       }
 
@@ -171,13 +189,14 @@ async function main() {
         throw new Error(`Email ${targetEmail} is already used by another account.`);
       }
 
-      const idTaken = txDb.prepare("SELECT id FROM users WHERE id = ? LIMIT 1").get(DEMO_ADMIN_ID);
-      const adminId = idTaken ? crypto.randomUUID() : DEMO_ADMIN_ID;
-      txDb
-        .prepare(
-          "INSERT INTO users (id, name, email, password_hash, role, created_at) VALUES (?, ?, ?, ?, 'admin', ?)"
-        )
-        .run(adminId, getAdminName(), targetEmail, passwordHash, now);
+      const idTaken = await client.query("SELECT id FROM public.users WHERE id = $1 LIMIT 1", [
+        DEMO_ADMIN_ID,
+      ]);
+      const adminId = (idTaken.rowCount || 0) > 0 ? crypto.randomUUID() : DEMO_ADMIN_ID;
+      await client.query(
+        "INSERT INTO public.users (id, name, email, password_hash, role, created_at) VALUES ($1, $2, $3, $4, 'admin', $5)",
+        [adminId, getAdminName(), targetEmail, passwordHash, now]
+      );
       return { action: "created" as const, email: targetEmail };
     });
 
@@ -195,7 +214,7 @@ async function main() {
     process.exitCode = 1;
   } finally {
     if (dbInitialized) {
-      closeDatabase();
+      await closeDatabase();
     }
   }
 }

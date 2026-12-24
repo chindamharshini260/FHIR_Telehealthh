@@ -1,19 +1,41 @@
 import crypto from "crypto";
 import type { Response } from "express";
-import { getDb, normalizePatientIdForQuery, parseJsonColumn } from "../config/db.js";
+import {
+  DatabaseNotConfiguredError,
+  normalizePatientIdForQuery,
+  parseJsonColumn,
+  queryAll,
+  queryOne,
+  toIsoString,
+} from "../config/db.js";
 import { idsMatch, type AuthenticatedRequest } from "../middleware/auth.js";
 import {
+  StorageNotConfiguredError,
+  createSignedReportUrl,
+  deleteReportFromSupabase,
+  downloadReportFromSupabase,
   guessMimeType,
-  readUploadedReportFile,
   sanitizeFileName,
-  saveUploadedReportFile,
-} from "../utils/fileStorage.js";
+  uploadReportToSupabase,
+} from "../utils/supabaseStorage.js";
+
+const VALID_LAB_STATUSES = new Set(["pending", "in_progress", "completed"]);
+
+function sendDbError(res: Response, error: unknown, fallbackMessage: string, logLabel: string) {
+  if (error instanceof DatabaseNotConfiguredError || error instanceof StorageNotConfiguredError) {
+    return res.status(503).json({ message: error.message, code: error.name });
+  }
+  console.error(logLabel, error);
+  return res.status(500).json({ message: fallbackMessage });
+}
 
 function hydrateLabReport(row: any) {
   if (!row) return row;
   return {
     ...row,
     result_values: parseJsonColumn(row.result_values, null),
+    requested_at: row.requested_at ? toIsoString(row.requested_at) : row.requested_at,
+    completed_at: row.completed_at ? toIsoString(row.completed_at) : null,
   };
 }
 
@@ -22,25 +44,33 @@ export async function getLabReports(req: AuthenticatedRequest, res: Response) {
     const user = req.authUser!;
     const requestedPatientId = req.query.patientId as string | undefined;
     const patientId = user.role === "patient" ? user.id : requestedPatientId;
-    const db = getDb();
 
     if (patientId) {
       const normalized = normalizePatientIdForQuery(patientId);
-      const rows = db
-        .prepare(
-          `SELECT * FROM lab_reports
-           WHERE patient_id = ? OR patient_id = ?
-           ORDER BY requested_at DESC`
-        )
-        .all(patientId, normalized);
+      const rows = await queryAll(
+        `SELECT * FROM public.lab_reports
+         WHERE patient_id::text = $1 OR patient_id::text = $2
+         ORDER BY requested_at DESC`,
+        [patientId, normalized]
+      );
       return res.json(rows.map(hydrateLabReport));
     }
 
-    const rows = db.prepare("SELECT * FROM lab_reports ORDER BY requested_at DESC").all();
+    if (user.role === "doctor") {
+      const normDoc = normalizePatientIdForQuery(user.id);
+      const rows = await queryAll(
+        `SELECT * FROM public.lab_reports
+         WHERE doctor_id::text = $1 OR doctor_id::text = $2
+         ORDER BY requested_at DESC`,
+        [user.id, normDoc]
+      );
+      return res.json(rows.map(hydrateLabReport));
+    }
+
+    const rows = await queryAll("SELECT * FROM public.lab_reports ORDER BY requested_at DESC");
     return res.json(rows.map(hydrateLabReport));
   } catch (error) {
-    console.error("Lab reports fetch error:", error);
-    return res.status(500).json({ message: "Failed to fetch lab reports" });
+    return sendDbError(res, error, "Failed to fetch lab reports", "Lab reports fetch error:");
   }
 }
 
@@ -52,11 +82,11 @@ export async function createLabReport(req: AuthenticatedRequest, res: Response) 
       return res.status(400).json({ message: "Patient and test name are required" });
     }
 
-    const db = getDb();
     const normPatient = normalizePatientIdForQuery(String(patientId));
-    const patientRow = db
-      .prepare("SELECT id, name FROM users WHERE (id = ? OR id = ?) AND role = 'patient' LIMIT 1")
-      .get(String(patientId), normPatient) as { id: string; name: string } | undefined;
+    const patientRow = await queryOne<{ id: string; name: string }>(
+      "SELECT id, name FROM public.users WHERE (id::text = $1 OR id::text = $2) AND role = 'patient' LIMIT 1",
+      [String(patientId), normPatient]
+    );
 
     if (!patientRow) {
       return res.status(404).json({ message: "Patient account not found" });
@@ -66,30 +96,29 @@ export async function createLabReport(req: AuthenticatedRequest, res: Response) 
     const requestedAt = new Date().toISOString();
     const resolvedPatientName = String(patientName || "").trim() || patientRow.name || "Patient";
 
-    db.prepare(
-      `INSERT INTO lab_reports (
+    const created = await queryOne(
+      `INSERT INTO public.lab_reports (
         id, patient_id, patient_name, doctor_id, doctor_name, test_name, test_category,
         priority, status, notes, requested_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      id,
-      patientRow.id,
-      resolvedPatientName,
-      doctor.id,
-      doctor.name || "Attending Physician",
-      String(testName).trim(),
-      testCategory || "Clinical Laboratory",
-      priority === "urgent" ? "urgent" : "routine",
-      "pending",
-      notes || null,
-      requestedAt
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', $9, $10)
+      RETURNING *`,
+      [
+        id,
+        patientRow.id,
+        resolvedPatientName,
+        doctor.id,
+        doctor.name || "Attending Physician",
+        String(testName).trim(),
+        testCategory || "Clinical Laboratory",
+        priority === "urgent" ? "urgent" : "routine",
+        notes ? String(notes).trim() : null,
+        requestedAt,
+      ]
     );
 
-    const created = db.prepare("SELECT * FROM lab_reports WHERE id = ? LIMIT 1").get(id);
     return res.status(201).json(hydrateLabReport(created));
   } catch (error) {
-    console.error("Create lab report error:", error);
-    return res.status(500).json({ message: "Failed to create lab request" });
+    return sendDbError(res, error, "Failed to create lab request", "Create lab report error:");
   }
 }
 
@@ -97,11 +126,17 @@ export async function updateLabReport(req: AuthenticatedRequest, res: Response) 
   try {
     const { reportId } = req.params;
     const { status, resultSummary, resultValues, reportFileName, reportFileData } = req.body;
-    const db = getDb();
 
-    const existing = db
-      .prepare("SELECT * FROM lab_reports WHERE id = ? LIMIT 1")
-      .get(reportId) as any;
+    if (status !== undefined && status !== null && !VALID_LAB_STATUSES.has(String(status))) {
+      return res.status(400).json({
+        message: "Invalid lab report status. Allowed values: pending, in_progress, completed.",
+      });
+    }
+
+    const existing = await queryOne<any>(
+      "SELECT * FROM public.lab_reports WHERE id = $1 LIMIT 1",
+      [reportId]
+    );
     if (!existing) {
       return res.status(404).json({ message: "Lab request not found" });
     }
@@ -109,18 +144,26 @@ export async function updateLabReport(req: AuthenticatedRequest, res: Response) 
     let nextFileName: string | null = null;
     let nextFilePath: string | null = null;
     let nextFileData: string | null = null;
+    let oldPathToDelete: string | null = null;
 
     if (reportFileData && typeof reportFileData === "string" && !reportFileData.startsWith("/api/")) {
       try {
-        const saved = saveUploadedReportFile(
+        const uploaded = await uploadReportToSupabase(
+          existing.patient_id,
           reportId,
           reportFileName || existing.report_file_name || "lab_report.pdf",
           reportFileData
         );
-        nextFileName = saved.originalFileName;
-        nextFilePath = saved.storedFileName;
+        nextFileName = uploaded.originalFileName;
+        nextFilePath = uploaded.objectPath;
         nextFileData = `/api/lab-reports/${encodeURIComponent(reportId)}/file`;
+        if (existing.report_file_path && existing.report_file_path !== nextFilePath) {
+          oldPathToDelete = existing.report_file_path;
+        }
       } catch (err: any) {
+        if (err instanceof StorageNotConfiguredError) {
+          return res.status(503).json({ message: err.message, code: err.name });
+        }
         return res.status(400).json({ message: err?.message || "Invalid report file upload" });
       }
     } else if (reportFileName) {
@@ -129,32 +172,36 @@ export async function updateLabReport(req: AuthenticatedRequest, res: Response) 
 
     const completedAt = status === "completed" ? new Date().toISOString() : null;
 
-    db.prepare(
-      `UPDATE lab_reports
-       SET status = COALESCE(?, status),
-           result_summary = COALESCE(?, result_summary),
-           result_values = COALESCE(?, result_values),
-           report_file_name = COALESCE(?, report_file_name),
-           report_file_path = COALESCE(?, report_file_path),
-           report_file_data = COALESCE(?, report_file_data),
-           completed_at = COALESCE(?, completed_at)
-       WHERE id = ?`
-    ).run(
-      status || null,
-      resultSummary ?? null,
-      resultValues ? JSON.stringify(resultValues) : null,
-      nextFileName,
-      nextFilePath,
-      nextFileData,
-      completedAt,
-      reportId
+    const updated = await queryOne(
+      `UPDATE public.lab_reports
+       SET status = COALESCE($1, status),
+           result_summary = COALESCE($2, result_summary),
+           result_values = COALESCE($3::jsonb, result_values),
+           report_file_name = COALESCE($4, report_file_name),
+           report_file_path = COALESCE($5, report_file_path),
+           report_file_data = COALESCE($6, report_file_data),
+           completed_at = COALESCE($7, completed_at)
+       WHERE id = $8
+       RETURNING *`,
+      [
+        status ? String(status) : null,
+        resultSummary ?? null,
+        resultValues ? JSON.stringify(resultValues) : null,
+        nextFileName,
+        nextFilePath,
+        nextFileData,
+        completedAt,
+        reportId,
+      ]
     );
 
-    const updated = db.prepare("SELECT * FROM lab_reports WHERE id = ? LIMIT 1").get(reportId);
+    if (oldPathToDelete) {
+      void deleteReportFromSupabase(oldPathToDelete);
+    }
+
     return res.json(hydrateLabReport(updated));
   } catch (error) {
-    console.error("Update lab report error:", error);
-    return res.status(500).json({ message: "Failed to update lab report" });
+    return sendDbError(res, error, "Failed to update lab report", "Update lab report error:");
   }
 }
 
@@ -167,28 +214,42 @@ export async function uploadLabReportFile(req: AuthenticatedRequest, res: Respon
       return res.status(400).json({ message: "fileName and fileData are required" });
     }
 
-    const db = getDb();
-    const existing = db
-      .prepare("SELECT * FROM lab_reports WHERE id = ? LIMIT 1")
-      .get(reportId) as any;
+    const existing = await queryOne<any>(
+      "SELECT * FROM public.lab_reports WHERE id = $1 LIMIT 1",
+      [reportId]
+    );
     if (!existing) {
       return res.status(404).json({ message: "Lab request not found" });
     }
 
-    const saved = saveUploadedReportFile(reportId, String(fileName), String(fileData));
+    const uploaded = await uploadReportToSupabase(
+      existing.patient_id,
+      reportId,
+      String(fileName),
+      String(fileData)
+    );
     const fileUrl = `/api/lab-reports/${encodeURIComponent(reportId)}/file`;
+    const oldPath = existing.report_file_path;
 
-    db.prepare(
-      `UPDATE lab_reports
-       SET report_file_name = ?,
-           report_file_path = ?,
-           report_file_data = ?
-       WHERE id = ?`
-    ).run(saved.originalFileName, saved.storedFileName, fileUrl, reportId);
+    const updated = await queryOne(
+      `UPDATE public.lab_reports
+       SET report_file_name = $1,
+           report_file_path = $2,
+           report_file_data = $3
+       WHERE id = $4
+       RETURNING *`,
+      [uploaded.originalFileName, uploaded.objectPath, fileUrl, reportId]
+    );
 
-    const updated = db.prepare("SELECT * FROM lab_reports WHERE id = ? LIMIT 1").get(reportId);
+    if (oldPath && oldPath !== uploaded.objectPath) {
+      void deleteReportFromSupabase(oldPath);
+    }
+
     return res.json(hydrateLabReport(updated));
   } catch (error: any) {
+    if (error instanceof DatabaseNotConfiguredError || error instanceof StorageNotConfiguredError) {
+      return res.status(503).json({ message: error.message, code: error.name });
+    }
     console.error("Upload lab report file error:", error);
     return res.status(400).json({ message: error?.message || "Failed to store report file" });
   }
@@ -198,9 +259,11 @@ export async function downloadLabReportFile(req: AuthenticatedRequest, res: Resp
   try {
     const user = req.authUser!;
     const { reportId } = req.params;
-    const db = getDb();
 
-    const report = db.prepare("SELECT * FROM lab_reports WHERE id = ? LIMIT 1").get(reportId) as any;
+    const report = await queryOne<any>(
+      "SELECT * FROM public.lab_reports WHERE id = $1 LIMIT 1",
+      [reportId]
+    );
     if (!report) {
       return res.status(404).json({ message: "Lab report not found" });
     }
@@ -212,9 +275,15 @@ export async function downloadLabReportFile(req: AuthenticatedRequest, res: Resp
     const downloadName = sanitizeFileName(report.report_file_name || "lab-report.bin");
 
     if (report.report_file_path) {
-      const loaded = readUploadedReportFile(report.report_file_path);
+      if (req.query.mode === "signed-url") {
+        const signedUrl = await createSignedReportUrl(report.report_file_path, 120);
+        if (signedUrl) {
+          return res.json({ url: signedUrl, expiresInSeconds: 120, fileName: downloadName });
+        }
+      }
+      const loaded = await downloadReportFromSupabase(report.report_file_path);
       if (loaded) {
-        res.setHeader("Content-Type", guessMimeType(downloadName));
+        res.setHeader("Content-Type", loaded.contentType || guessMimeType(downloadName));
         res.setHeader("Content-Disposition", `attachment; filename="${downloadName}"`);
         return res.send(loaded.buffer);
       }
@@ -232,9 +301,8 @@ export async function downloadLabReportFile(req: AuthenticatedRequest, res: Resp
       }
     }
 
-    return res.status(404).json({ message: "Report file not found on storage volume" });
+    return res.status(404).json({ message: "Report file not found in Supabase Storage" });
   } catch (error) {
-    console.error("Download lab report file error:", error);
-    return res.status(500).json({ message: "Failed to read report file" });
+    return sendDbError(res, error, "Failed to read report file", "Download lab report file error:");
   }
 }

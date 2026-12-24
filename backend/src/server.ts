@@ -11,8 +11,8 @@ async function startBackend() {
   });
 
   const shutdown = () => {
-    server.close(() => {
-      closeDatabase();
+    server.close(async () => {
+      await closeDatabase();
       process.exit(0);
     });
   };

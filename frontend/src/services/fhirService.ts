@@ -852,12 +852,12 @@ export function createThyroidObservations(
             coding: [
               {
                 system: "http://loinc.org",
-                code: "3024-7",
+                code: "3026-2",
                 display:
-                  "Thyroxine (T4)",
+                  "Thyroxine (T4) [Mass/volume] in Serum or Plasma",
               },
             ],
-            text: "T4",
+            text: "Total Thyroxine (T4)",
           },
 
           effectiveDateTime:
@@ -996,5 +996,42 @@ export function createConditionResource(
 
     recordedDate:
       new Date().toISOString(),
+  };
+}
+
+// ============================================================
+// FHIR PATIENT RESOURCE
+// ============================================================
+
+export function createPatientResource(params: {
+  id: string;
+  name: string;
+  email?: string;
+  gender?: "male" | "female" | "other" | "unknown";
+  birthDate?: string;
+}) {
+  return {
+    resourceType: "Patient",
+    id: params.id,
+    active: true,
+    name: [
+      {
+        use: "official",
+        text: params.name,
+      },
+    ],
+    ...(params.email
+      ? {
+          telecom: [
+            {
+              system: "email",
+              value: params.email,
+              use: "home",
+            },
+          ],
+        }
+      : {}),
+    ...(params.gender ? { gender: params.gender } : {}),
+    ...(params.birthDate ? { birthDate: params.birthDate } : {}),
   };
 }

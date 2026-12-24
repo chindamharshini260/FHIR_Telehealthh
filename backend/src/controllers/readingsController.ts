@@ -1,6 +1,13 @@
 import crypto from "crypto";
 import type { Response } from "express";
-import { getDb, normalizePatientIdForQuery, parseJsonColumn } from "../config/db.js";
+import {
+  DatabaseNotConfiguredError,
+  normalizePatientIdForQuery,
+  parseJsonColumn,
+  queryAll,
+  queryOne,
+  toIsoString,
+} from "../config/db.js";
 import { type AuthenticatedRequest } from "../middleware/auth.js";
 import type { HealthReading } from "../models/types.js";
 import {
@@ -9,14 +16,27 @@ import {
   evaluateUnifiedLocal,
 } from "../services/mlService.js";
 
-function loadPatientDemographics(patientId: string): Record<string, any> {
-  const db = getDb();
+function sendDbError(res: Response, error: unknown, fallbackMessage: string, logLabel: string) {
+  if (error instanceof DatabaseNotConfiguredError) {
+    return res.status(503).json({ message: error.message, code: error.name });
+  }
+  if (error instanceof MlValidationError) {
+    return res.status(400).json({
+      message: error.message,
+      missing: error.missing,
+      invalid: error.invalid,
+    });
+  }
+  console.error(logLabel, error);
+  return res.status(500).json({ message: fallbackMessage });
+}
+
+async function loadPatientDemographics(patientId: string): Promise<Record<string, any>> {
   const normalized = normalizePatientIdForQuery(patientId);
-  const row = db
-    .prepare(
-      "SELECT demographics FROM patient_profiles WHERE patient_id = ? OR patient_id = ? LIMIT 1"
-    )
-    .get(patientId, normalized) as { demographics?: string } | undefined;
+  const row = await queryOne<{ demographics?: unknown }>(
+    "SELECT demographics FROM public.patient_profiles WHERE patient_id::text = $1 OR patient_id::text = $2 LIMIT 1",
+    [patientId, normalized]
+  );
   return row ? parseJsonColumn<Record<string, any>>(row.demographics, {}) : {};
 }
 
@@ -25,6 +45,7 @@ function hydrateReadingRow(row: any): HealthReading {
     ...row,
     readings: parseJsonColumn(row.readings, {}),
     missing_fields: parseJsonColumn(row.missing_fields, null),
+    recorded_at: row.recorded_at ? toIsoString(row.recorded_at) : row.recorded_at,
   };
 }
 
@@ -61,11 +82,11 @@ export async function createReading(req: AuthenticatedRequest, res: Response) {
       return res.status(400).json({ message: "Patient ID, condition and readings are required" });
     }
 
-    const db = getDb();
     const normPatient = normalizePatientIdForQuery(rawTargetId);
-    const patientRow = db
-      .prepare("SELECT id FROM users WHERE id = ? OR id = ? LIMIT 1")
-      .get(rawTargetId, normPatient) as { id: string } | undefined;
+    const patientRow = await queryOne<{ id: string }>(
+      "SELECT id FROM public.users WHERE (id::text = $1 OR id::text = $2) AND role = 'patient' LIMIT 1",
+      [rawTargetId, normPatient]
+    );
 
     if (!patientRow) {
       return res.status(404).json({ message: "Patient account not found" });
@@ -83,15 +104,15 @@ export async function createReading(req: AuthenticatedRequest, res: Response) {
       return res.status(400).json({ message: "At least one valid vital measurement is required" });
     }
 
-    const demographics = loadPatientDemographics(targetPatientId);
-    const condRow = db
-      .prepare(
-        `SELECT ml_profile, condition_details FROM patient_conditions
-         WHERE patient_id = ? AND LOWER(condition) = LOWER(?) LIMIT 1`
-      )
-      .get(targetPatientId, String(condition)) as
-      | { ml_profile?: string; condition_details?: string }
-      | undefined;
+    const [demographics, condRow] = await Promise.all([
+      loadPatientDemographics(targetPatientId),
+      queryOne<{ ml_profile?: unknown; condition_details?: unknown }>(
+        `SELECT ml_profile, condition_details FROM public.patient_conditions
+         WHERE patient_id = $1 AND LOWER(condition) = LOWER($2) LIMIT 1`,
+        [targetPatientId, String(condition)]
+      ),
+    ]);
+
     const mlProfile = condRow
       ? {
           ...parseJsonColumn<Record<string, any>>(condRow.condition_details, {}),
@@ -106,28 +127,29 @@ export async function createReading(req: AuthenticatedRequest, res: Response) {
       mlProfile
     );
 
-    const id = `reading-${crypto.randomUUID().slice(0, 8)}`;
+    const id = crypto.randomUUID();
     const recordedAt = new Date().toISOString();
     const missingFieldsJson =
       "missingFields" in evaluated ? JSON.stringify(evaluated.missingFields) : null;
 
-    db.prepare(
-      `INSERT INTO health_readings (
+    const inserted = await queryOne(
+      `INSERT INTO public.health_readings (
         id, patient_id, condition, readings, risk_level, risk_summary, missing_fields, evaluation_source, recorded_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      id,
-      targetPatientId,
-      String(condition),
-      JSON.stringify(cleanReadings),
-      evaluated.risk,
-      evaluated.message || null,
-      missingFieldsJson,
-      evaluated.source,
-      recordedAt
+      ) VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7::jsonb, $8, $9)
+      RETURNING *`,
+      [
+        id,
+        targetPatientId,
+        String(condition),
+        JSON.stringify(cleanReadings),
+        evaluated.risk,
+        evaluated.message || null,
+        missingFieldsJson,
+        evaluated.source,
+        recordedAt,
+      ]
     );
 
-    const inserted = db.prepare("SELECT * FROM health_readings WHERE id = ? LIMIT 1").get(id);
     const reading = hydrateReadingRow(inserted);
 
     return res.status(201).json({
@@ -135,57 +157,49 @@ export async function createReading(req: AuthenticatedRequest, res: Response) {
       reading,
       evaluation: evaluated,
     });
-  } catch (error: any) {
-    if (error instanceof MlValidationError) {
-      return res.status(400).json({
-        message: error.message,
-        missing: error.missing,
-        invalid: error.invalid,
-      });
-    }
-    console.error("Health reading save error:", error);
-    return res.status(500).json({ message: "Failed to save health reading" });
+  } catch (error) {
+    return sendDbError(res, error, "Failed to save health reading", "Health reading save error:");
   }
 }
 
 export async function getPatientReadings(req: AuthenticatedRequest, res: Response) {
   try {
     const { patientId } = req.params;
-    const db = getDb();
     const normalized = normalizePatientIdForQuery(patientId);
-    const demographics = loadPatientDemographics(patientId);
-
-    const rows = db
-      .prepare(
-        `SELECT * FROM health_readings
-         WHERE patient_id = ? OR patient_id = ?
-         ORDER BY recorded_at DESC`
-      )
-      .all(patientId, normalized);
+    const [demographics, rows] = await Promise.all([
+      loadPatientDemographics(patientId),
+      queryAll(
+        `SELECT * FROM public.health_readings
+         WHERE patient_id::text = $1 OR patient_id::text = $2
+         ORDER BY recorded_at DESC`,
+        [patientId, normalized]
+      ),
+    ]);
 
     return res.json(rows.map((r) => enrichReadingRisk(hydrateReadingRow(r), demographics)));
   } catch (error) {
-    console.error("Fetch health readings error:", error);
-    return res.status(500).json({ message: "Failed to fetch health readings" });
+    return sendDbError(
+      res,
+      error,
+      "Failed to fetch health readings",
+      "Fetch health readings error:"
+    );
   }
 }
 
 export async function getDoctorReadings(_req: AuthenticatedRequest, res: Response) {
   try {
-    const db = getDb();
-    const rows = db
-      .prepare(
-        `SELECT hr.id, hr.patient_id, u.name AS patient_name, hr.condition,
-                hr.readings, hr.risk_level, hr.risk_summary, hr.missing_fields,
-                hr.evaluation_source, hr.recorded_at,
-                pc.ml_profile, pp.demographics
-         FROM health_readings hr
-         JOIN users u ON hr.patient_id = u.id
-         LEFT JOIN patient_conditions pc ON pc.patient_id = hr.patient_id AND pc.condition = hr.condition
-         LEFT JOIN patient_profiles pp ON pp.patient_id = hr.patient_id
-         ORDER BY hr.recorded_at DESC`
-      )
-      .all() as any[];
+    const rows = await queryAll<any>(
+      `SELECT hr.id, hr.patient_id, u.name AS patient_name, hr.condition,
+              hr.readings, hr.risk_level, hr.risk_summary, hr.missing_fields,
+              hr.evaluation_source, hr.recorded_at,
+              pc.ml_profile, pp.demographics
+       FROM public.health_readings hr
+       JOIN public.users u ON hr.patient_id = u.id
+       LEFT JOIN public.patient_conditions pc ON pc.patient_id = hr.patient_id AND LOWER(pc.condition) = LOWER(hr.condition)
+       LEFT JOIN public.patient_profiles pp ON pp.patient_id = hr.patient_id
+       ORDER BY hr.recorded_at DESC`
+    );
 
     const hydrated = rows.map((row) => {
       const demographics = parseJsonColumn(row.demographics, {});
@@ -201,7 +215,11 @@ export async function getDoctorReadings(_req: AuthenticatedRequest, res: Respons
 
     return res.json(hydrated);
   } catch (error) {
-    console.error("Doctor health readings error:", error);
-    return res.status(500).json({ message: "Failed to fetch patient health records" });
+    return sendDbError(
+      res,
+      error,
+      "Failed to fetch patient health records",
+      "Doctor health readings error:"
+    );
   }
 }

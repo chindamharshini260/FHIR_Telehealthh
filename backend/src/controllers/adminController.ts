@@ -1,7 +1,18 @@
 import bcrypt from "bcryptjs";
 import crypto from "crypto";
 import type { Request, Response } from "express";
-import { getDb, normalizePatientIdForQuery, runInTransaction } from "../config/db.js";
+import {
+  DatabaseNotConfiguredError,
+  getDatabaseStatus,
+  isUniqueViolation,
+  normalizePatientIdForQuery,
+  query,
+  queryAll,
+  queryOne,
+  toIsoString,
+  withTransaction,
+} from "../config/db.js";
+import { isStorageConfigured } from "../config/env.js";
 import type { AuthenticatedRequest } from "../middleware/auth.js";
 import type { NotificationItem } from "../models/types.js";
 import { resolveEffectiveRole } from "../utils/roleUtils.js";
@@ -9,54 +20,82 @@ import { resolveEffectiveRole } from "../utils/roleUtils.js";
 const BCRYPT_ROUNDS = 12;
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-function isUniqueConstraintError(error: unknown): boolean {
-  const code = (error as { code?: string } | null)?.code || "";
-  return code.startsWith("SQLITE_CONSTRAINT_UNIQUE") || code === "SQLITE_CONSTRAINT";
+function sendDbError(res: Response, error: unknown, fallbackMessage: string, logLabel: string) {
+  if (error instanceof DatabaseNotConfiguredError) {
+    return res.status(503).json({ message: error.message, code: error.name });
+  }
+  console.error(logLabel, error);
+  return res.status(500).json({ message: fallbackMessage });
 }
 
-export function getHealth(_req: Request, res: Response) {
+export async function getHealth(_req: Request, res: Response) {
+  const status = getDatabaseStatus();
+  const storageConfigured = isStorageConfigured();
+
+  if (!status.configured) {
+    return res.status(200).json({
+      status: "degraded",
+      database: status.engine,
+      configured: false,
+      ready: false,
+      storageConfigured,
+      message:
+        "FHIR Telehealth backend is running, but DATABASE_URL (Supabase PostgreSQL) is not configured yet.",
+    });
+  }
+
   try {
-    const db = getDb();
-    db.prepare("SELECT 1").get();
+    await query("SELECT 1");
     return res.json({
       status: "ok",
-      database: "sqlite",
-      message: "FHIR Telehealth Backend is running",
+      database: status.engine,
+      configured: true,
+      ready: true,
+      storageConfigured,
+      message: "FHIR Telehealth Backend is running and connected to Supabase PostgreSQL",
     });
   } catch (error) {
     console.error("Health check DB error:", error);
-    return res.status(500).json({
+    return res.status(503).json({
       status: "error",
-      database: "sqlite",
-      message: "SQLite database check failed",
+      database: status.engine,
+      configured: true,
+      ready: false,
+      storageConfigured,
+      message: "Supabase PostgreSQL health check failed",
     });
   }
 }
 
 export async function testDb(_req: Request, res: Response) {
   try {
-    const db = getDb();
-    const row = db.prepare("SELECT datetime('now') AS now").get() as { now: string };
+    const row = await queryOne<{ now: Date | string }>("SELECT NOW() AS now");
     return res.json({
-      message: "SQLite connected successfully",
-      time: row.now,
+      message: "Supabase PostgreSQL connected successfully",
+      time: row ? toIsoString(row.now) : new Date().toISOString(),
     });
   } catch (error) {
-    console.error("DB test error:", error);
-    return res.status(500).json({ message: "SQLite database query failed" });
+    return sendDbError(res, error, "Supabase PostgreSQL query failed", "DB test error:");
   }
 }
 
 export async function getAdminUsers(_req: AuthenticatedRequest, res: Response) {
   try {
-    const db = getDb();
-    const rows = db
-      .prepare("SELECT id, name, email, role, created_at FROM users ORDER BY created_at DESC")
-      .all();
-    return res.json(rows);
+    const rows = await queryAll<{
+      id: string;
+      name: string;
+      email: string;
+      role: string;
+      created_at: Date | string;
+    }>("SELECT id, name, email, role, created_at FROM public.users ORDER BY created_at DESC");
+    return res.json(
+      rows.map((r) => ({
+        ...r,
+        created_at: toIsoString(r.created_at),
+      }))
+    );
   } catch (error) {
-    console.error("Admin users error:", error);
-    return res.status(500).json({ message: "Failed to fetch users" });
+    return sendDbError(res, error, "Failed to fetch users", "Admin users error:");
   }
 }
 
@@ -100,18 +139,18 @@ export async function createAdminUser(req: AuthenticatedRequest, res: Response) 
       return res.status(400).json({ message: "Password must be 128 characters or fewer" });
     }
 
-    const db = getDb();
-    const existing = db
-      .prepare("SELECT id FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1")
-      .get(cleanEmail);
+    const existing = await queryOne<{ id: string }>(
+      "SELECT id FROM public.users WHERE LOWER(email) = LOWER($1) LIMIT 1",
+      [cleanEmail]
+    );
     if (existing) {
       return res.status(409).json({ message: "Email already exists" });
     }
 
     if (normalizedRole === "admin") {
-      const existingAdmin = db
-        .prepare("SELECT id FROM users WHERE role = 'admin' LIMIT 1")
-        .get();
+      const existingAdmin = await queryOne<{ id: string }>(
+        "SELECT id FROM public.users WHERE role = 'admin' LIMIT 1"
+      );
       if (existingAdmin) {
         return res.status(409).json({
           message:
@@ -124,31 +163,36 @@ export async function createAdminUser(req: AuthenticatedRequest, res: Response) 
     const userId = crypto.randomUUID();
     const now = new Date().toISOString();
 
-    const conflict = runInTransaction((txDb) => {
+    const conflict = await withTransaction(async (client) => {
       if (normalizedRole === "admin") {
-        const adminRow = txDb
-          .prepare("SELECT id FROM users WHERE role = 'admin' LIMIT 1")
-          .get();
-        if (adminRow) {
+        const adminRow = await client.query(
+          "SELECT id FROM public.users WHERE role = 'admin' LIMIT 1"
+        );
+        if ((adminRow.rowCount || 0) > 0) {
           return "admin_exists" as const;
         }
       }
 
-      txDb
-        .prepare(
-          "INSERT INTO users (id, name, email, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?, ?)"
-        )
-        .run(userId, cleanName, cleanEmail, passwordHash, normalizedRole, now);
+      await client.query(
+        "INSERT INTO public.users (id, name, email, password_hash, role, created_at) VALUES ($1, $2, $3, $4, $5, $6)",
+        [userId, cleanName, cleanEmail, passwordHash, normalizedRole, now]
+      );
 
       if (normalizedRole === "patient") {
-        txDb
-          .prepare(
-            `INSERT INTO patient_profiles (
-              patient_id, onboarding_completed, has_no_diagnosed_conditions, demographics, updated_at
-            ) VALUES (?, 0, 0, '{}', ?)
-            ON CONFLICT (patient_id) DO NOTHING`
-          )
-          .run(userId, now);
+        await client.query(
+          `INSERT INTO public.patient_profiles (
+            patient_id, onboarding_completed, has_no_diagnosed_conditions, demographics, updated_at
+          ) VALUES ($1, FALSE, FALSE, '{}'::jsonb, $2)
+          ON CONFLICT (patient_id) DO NOTHING`,
+          [userId, now]
+        );
+      } else if (normalizedRole === "doctor") {
+        await client.query(
+          `INSERT INTO public.doctor_profiles (doctor_id, specialty, license_number, updated_at)
+           VALUES ($1, NULL, NULL, $2)
+           ON CONFLICT (doctor_id) DO NOTHING`,
+          [userId, now]
+        );
       }
 
       return null;
@@ -169,13 +213,12 @@ export async function createAdminUser(req: AuthenticatedRequest, res: Response) 
       created_at: now,
     });
   } catch (error) {
-    if (isUniqueConstraintError(error)) {
+    if (isUniqueViolation(error)) {
       return res.status(409).json({
         message: "Email already exists or an administrator account is already configured.",
       });
     }
-    console.error("Admin create user error:", error);
-    return res.status(500).json({ message: "Failed to create user" });
+    return sendDbError(res, error, "Failed to create user", "Admin create user error:");
   }
 }
 
@@ -194,10 +237,10 @@ export async function resetUserPasswordByAdmin(req: AuthenticatedRequest, res: R
       return res.status(400).json({ message: "New password must be 128 characters or fewer" });
     }
 
-    const db = getDb();
-    const target = db
-      .prepare("SELECT id, email, role FROM users WHERE id = ? LIMIT 1")
-      .get(targetId) as { id: string; email: string; role: string } | undefined;
+    const target = await queryOne<{ id: string; email: string; role: string }>(
+      "SELECT id, email, role FROM public.users WHERE id = $1 LIMIT 1",
+      [targetId]
+    );
 
     if (!target) {
       return res.status(404).json({ message: "User account not found" });
@@ -211,15 +254,19 @@ export async function resetUserPasswordByAdmin(req: AuthenticatedRequest, res: R
     }
 
     const passwordHash = await bcrypt.hash(newPassword, BCRYPT_ROUNDS);
-    runInTransaction((txDb) => {
-      txDb.prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(passwordHash, target.id);
-      txDb.prepare("DELETE FROM password_resets WHERE LOWER(email) = LOWER(?)").run(target.email);
+    await withTransaction(async (client) => {
+      await client.query("UPDATE public.users SET password_hash = $1 WHERE id = $2", [
+        passwordHash,
+        target.id,
+      ]);
+      await client.query("DELETE FROM public.password_resets WHERE LOWER(email) = LOWER($1)", [
+        target.email,
+      ]);
     });
 
     return res.json({ message: "Password updated successfully." });
   } catch (error) {
-    console.error("Admin reset user password error:", error);
-    return res.status(500).json({ message: "Failed to reset password" });
+    return sendDbError(res, error, "Failed to reset password", "Admin reset user password error:");
   }
 }
 
@@ -230,17 +277,15 @@ export async function getNotifications(req: AuthenticatedRequest, res: Response)
     const normalizedId = normalizePatientIdForQuery(userId);
     const role = authUser.role;
     const notifications: NotificationItem[] = [];
-    const db = getDb();
 
     if (role === "patient") {
-      const aptRows = db
-        .prepare(
-          `SELECT id, status, reason, appointment_date
-           FROM appointments
-           WHERE patient_id = ? OR patient_id = ?
-           ORDER BY appointment_date DESC LIMIT 3`
-        )
-        .all(userId, normalizedId) as any[];
+      const aptRows = await queryAll<any>(
+        `SELECT id, status, reason, appointment_date
+         FROM public.appointments
+         WHERE patient_id::text = $1 OR patient_id::text = $2
+         ORDER BY appointment_date DESC LIMIT 3`,
+        [userId, normalizedId]
+      );
 
       aptRows.forEach((a) => {
         notifications.push({
@@ -253,14 +298,13 @@ export async function getNotifications(req: AuthenticatedRequest, res: Response)
         });
       });
 
-      const labRows = db
-        .prepare(
-          `SELECT id, test_name, result_summary, completed_at
-           FROM lab_reports
-           WHERE (patient_id = ? OR patient_id = ?) AND status = 'completed'
-           ORDER BY completed_at DESC LIMIT 2`
-        )
-        .all(userId, normalizedId) as any[];
+      const labRows = await queryAll<any>(
+        `SELECT id, test_name, result_summary, completed_at
+         FROM public.lab_reports
+         WHERE (patient_id::text = $1 OR patient_id::text = $2) AND status = 'completed'
+         ORDER BY completed_at DESC LIMIT 2`,
+        [userId, normalizedId]
+      );
 
       labRows.forEach((l) => {
         notifications.push({
@@ -273,15 +317,14 @@ export async function getNotifications(req: AuthenticatedRequest, res: Response)
         });
       });
     } else if (role === "doctor") {
-      const aptRows = db
-        .prepare(
-          `SELECT a.id, a.reason, a.appointment_date, u.name AS patient_name
-           FROM appointments a
-           LEFT JOIN users u ON a.patient_id = u.id
-           WHERE a.status = 'pending'
-           ORDER BY a.appointment_date DESC LIMIT 4`
-        )
-        .all() as any[];
+      const aptRows = await queryAll<any>(
+        `SELECT a.id, a.reason, a.appointment_date, u.name AS patient_name
+         FROM public.appointments a
+         LEFT JOIN public.users u ON a.patient_id = u.id
+         WHERE a.status = 'pending' AND (a.doctor_id::text = $1 OR a.doctor_id::text = $2)
+         ORDER BY a.appointment_date DESC LIMIT 4`,
+        [userId, normalizedId]
+      );
 
       aptRows.forEach((a) => {
         notifications.push({
@@ -294,14 +337,13 @@ export async function getNotifications(req: AuthenticatedRequest, res: Response)
         });
       });
 
-      const labRows = db
-        .prepare(
-          `SELECT id, patient_name, test_name, completed_at
-           FROM lab_reports
-           WHERE status = 'completed'
-           ORDER BY completed_at DESC LIMIT 3`
-        )
-        .all() as any[];
+      const labRows = await queryAll<any>(
+        `SELECT id, patient_name, test_name, completed_at
+         FROM public.lab_reports
+         WHERE status = 'completed' AND (doctor_id::text = $1 OR doctor_id::text = $2)
+         ORDER BY completed_at DESC LIMIT 3`,
+        [userId, normalizedId]
+      );
 
       labRows.forEach((l) => {
         notifications.push({
@@ -314,11 +356,11 @@ export async function getNotifications(req: AuthenticatedRequest, res: Response)
         });
       });
     } else if (role === "admin") {
-      const uRow = db.prepare("SELECT COUNT(*) AS cnt FROM users").get() as { cnt: number };
+      const uRow = await queryOne<{ cnt: string }>("SELECT COUNT(*)::text AS cnt FROM public.users");
       notifications.push({
         id: "notif-admin-1",
         title: "FHIR R4 Gateway Active",
-        description: `${uRow?.cnt ?? 0} registered platform accounts`,
+        description: `${Number(uRow?.cnt || 0)} registered platform accounts`,
         time: "Today",
         severity: "success",
         path: "/admin",
@@ -327,6 +369,9 @@ export async function getNotifications(req: AuthenticatedRequest, res: Response)
 
     return res.json(notifications);
   } catch (error) {
+    if (error instanceof DatabaseNotConfiguredError) {
+      return res.status(503).json({ message: error.message });
+    }
     console.error("Notifications error:", error);
     return res.status(500).json([]);
   }

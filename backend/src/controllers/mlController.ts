@@ -1,6 +1,13 @@
 import crypto from "crypto";
 import type { Response } from "express";
-import { getDb, normalizePatientIdForQuery, parseJsonColumn } from "../config/db.js";
+import {
+  DatabaseNotConfiguredError,
+  normalizePatientIdForQuery,
+  parseJsonColumn,
+  queryAll,
+  queryOne,
+  toIsoString,
+} from "../config/db.js";
 import { idsMatch, type AuthenticatedRequest } from "../middleware/auth.js";
 import type { MLPredictionRecord } from "../models/types.js";
 import {
@@ -18,26 +25,45 @@ import {
   predictHypertensionLocal,
 } from "../services/mlService.js";
 
-function loadPatientMlContext(patientId: string | null, conditionKey?: string): {
+function sendDbOrServerError(res: Response, error: unknown, fallbackMessage: string, logLabel: string) {
+  if (error instanceof DatabaseNotConfiguredError) {
+    return res.status(503).json({ message: error.message, code: error.name });
+  }
+  if (error instanceof MlValidationError) {
+    return res.status(400).json({
+      message: error.message,
+      missing: error.missing,
+      invalid: error.invalid,
+    });
+  }
+  console.error(logLabel, error);
+  return res.status(500).json({ message: fallbackMessage });
+}
+
+async function loadPatientMlContext(
+  patientId: string | null,
+  conditionKey?: string
+): Promise<{
   demographics: Record<string, any>;
   mlProfile: Record<string, any>;
-} {
+}> {
   if (!patientId) return { demographics: {}, mlProfile: {} };
-  const db = getDb();
   const norm = normalizePatientIdForQuery(patientId);
-  const profRow = db
-    .prepare("SELECT demographics FROM patient_profiles WHERE patient_id = ? OR patient_id = ? LIMIT 1")
-    .get(patientId, norm) as { demographics?: string } | undefined;
-  const demographics = profRow?.demographics ? parseJsonColumn<Record<string, any>>(profRow.demographics, {}) : {};
+  const profRow = await queryOne<{ demographics?: unknown }>(
+    "SELECT demographics FROM public.patient_profiles WHERE patient_id::text = $1 OR patient_id::text = $2 LIMIT 1",
+    [patientId, norm]
+  );
+  const demographics = profRow?.demographics
+    ? parseJsonColumn<Record<string, any>>(profRow.demographics, {})
+    : {};
 
   let mlProfile: Record<string, any> = {};
   if (conditionKey) {
-    const condRow = db
-      .prepare(
-        `SELECT ml_profile, condition_details FROM patient_conditions
-         WHERE (patient_id = ? OR patient_id = ?) AND LOWER(condition) = LOWER(?) LIMIT 1`
-      )
-      .get(patientId, norm, conditionKey) as { ml_profile?: string; condition_details?: string } | undefined;
+    const condRow = await queryOne<{ ml_profile?: unknown; condition_details?: unknown }>(
+      `SELECT ml_profile, condition_details FROM public.patient_conditions
+       WHERE (patient_id::text = $1 OR patient_id::text = $2) AND LOWER(condition) = LOWER($3) LIMIT 1`,
+      [patientId, norm, conditionKey]
+    );
     if (condRow) {
       mlProfile = {
         ...parseJsonColumn<Record<string, any>>(condRow.condition_details, {}),
@@ -45,9 +71,10 @@ function loadPatientMlContext(patientId: string | null, conditionKey?: string): 
       };
     }
   }
-  const allConds = db
-    .prepare("SELECT LOWER(condition) AS cond FROM patient_conditions WHERE patient_id = ? OR patient_id = ?")
-    .all(patientId, norm) as Array<{ cond: string }>;
+  const allConds = await queryAll<{ cond: string }>(
+    "SELECT LOWER(condition) AS cond FROM public.patient_conditions WHERE patient_id::text = $1 OR patient_id::text = $2",
+    [patientId, norm]
+  );
   const condSet = new Set(allConds.map((c) => c.cond));
   if (condSet.has("diabetes") && mlProfile.diab === undefined) mlProfile.diab = 1;
   if (condSet.has("hypertension") && mlProfile.hypertension === undefined) mlProfile.hypertension = 1;
@@ -62,6 +89,7 @@ function hydratePredictionRow(row: any): MLPredictionRecord {
     prediction: Number(row.prediction),
     probability:
       row.probability !== null && row.probability !== undefined ? Number(row.probability) : null,
+    created_at: row.created_at ? toIsoString(row.created_at) : row.created_at,
   };
 }
 
@@ -78,16 +106,16 @@ function resolveTargetPatientId(req: AuthenticatedRequest): string | null {
   return rawPatientId;
 }
 
-function resolveExistingPatientId(patientId: string): string | null {
-  const db = getDb();
+async function resolveExistingPatientId(patientId: string): Promise<string | null> {
   const normalized = normalizePatientIdForQuery(patientId);
-  const row = db
-    .prepare("SELECT id FROM users WHERE (id = ? OR id = ?) AND role = 'patient' LIMIT 1")
-    .get(patientId, normalized) as { id: string } | undefined;
+  const row = await queryOne<{ id: string }>(
+    "SELECT id FROM public.users WHERE (id::text = $1 OR id::text = $2) AND role = 'patient' LIMIT 1",
+    [patientId, normalized]
+  );
   return row ? row.id : null;
 }
 
-function persistPrediction(
+async function persistPrediction(
   patientId: string | null,
   condition: string,
   modelName: string,
@@ -99,11 +127,10 @@ function persistPrediction(
     message?: string;
     source?: string;
   }
-): MLPredictionRecord | null {
+): Promise<MLPredictionRecord | null> {
   if (!patientId || result.prediction === null) return null;
 
-  const db = getDb();
-  const canonicalPatientId = resolveExistingPatientId(patientId);
+  const canonicalPatientId = await resolveExistingPatientId(patientId);
   if (!canonicalPatientId) return null;
 
   const id = `ml-pred-${crypto.randomUUID().slice(0, 8)}`;
@@ -113,25 +140,26 @@ function persistPrediction(
       ? Number(result.probability)
       : null;
 
-  db.prepare(
-    `INSERT INTO ml_predictions (
+  const inserted = await queryOne(
+    `INSERT INTO public.ml_predictions (
       id, patient_id, condition, model_name, inputs, prediction, probability, risk, message, source, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    id,
-    canonicalPatientId,
-    condition,
-    modelName,
-    JSON.stringify(inputs || {}),
-    Number(result.prediction),
-    prob,
-    String(result.risk),
-    result.message || null,
-    result.source || "python_ml_service",
-    createdAt
+    ) VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11)
+    RETURNING *`,
+    [
+      id,
+      canonicalPatientId,
+      condition,
+      modelName,
+      JSON.stringify(inputs || {}),
+      Number(result.prediction),
+      prob,
+      String(result.risk),
+      result.message || null,
+      result.source || "python_ml_service",
+      createdAt,
+    ]
   );
 
-  const inserted = db.prepare("SELECT * FROM ml_predictions WHERE id = ? LIMIT 1").get(id);
   return inserted ? hydratePredictionRow(inserted) : null;
 }
 
@@ -158,7 +186,11 @@ export async function heartDiseasePrediction(req: AuthenticatedRequest, res: Res
     if (patientId === "__FORBIDDEN__") {
       return res.status(403).json({ message: "Access denied for target patient" });
     }
-    if (patientId && req.authUser?.role !== "patient" && !resolveExistingPatientId(patientId)) {
+    if (
+      patientId &&
+      req.authUser?.role !== "patient" &&
+      !(await resolveExistingPatientId(patientId))
+    ) {
       return res.status(404).json({ message: "Target patient account not found" });
     }
 
@@ -182,7 +214,7 @@ export async function heartDiseasePrediction(req: AuthenticatedRequest, res: Res
       () => predictHeartDiseaseLocal(featurePayload)
     );
 
-    const savedRecord = persistPrediction(
+    const savedRecord = await persistPrediction(
       patientId,
       "heart_disease",
       "Heart Disease Risk Classifier",
@@ -195,16 +227,13 @@ export async function heartDiseasePrediction(req: AuthenticatedRequest, res: Res
       prediction,
       savedRecord,
     });
-  } catch (error: any) {
-    if (error instanceof MlValidationError) {
-      return res.status(400).json({
-        message: error.message,
-        missing: error.missing,
-        invalid: error.invalid,
-      });
-    }
-    console.error("Heart disease prediction error:", error);
-    return res.status(500).json({ message: "Failed to get ML prediction" });
+  } catch (error) {
+    return sendDbOrServerError(
+      res,
+      error,
+      "Failed to get ML prediction",
+      "Heart disease prediction error:"
+    );
   }
 }
 
@@ -214,7 +243,11 @@ export async function hypertensionPrediction(req: AuthenticatedRequest, res: Res
     if (patientId === "__FORBIDDEN__") {
       return res.status(403).json({ message: "Access denied for target patient" });
     }
-    if (patientId && req.authUser?.role !== "patient" && !resolveExistingPatientId(patientId)) {
+    if (
+      patientId &&
+      req.authUser?.role !== "patient" &&
+      !(await resolveExistingPatientId(patientId))
+    ) {
       return res.status(404).json({ message: "Target patient account not found" });
     }
 
@@ -238,7 +271,7 @@ export async function hypertensionPrediction(req: AuthenticatedRequest, res: Res
       () => predictHypertensionLocal(featurePayload)
     );
 
-    const savedRecord = persistPrediction(
+    const savedRecord = await persistPrediction(
       patientId,
       "hypertension",
       "Hypertension Risk Classifier",
@@ -251,16 +284,13 @@ export async function hypertensionPrediction(req: AuthenticatedRequest, res: Res
       prediction,
       savedRecord,
     });
-  } catch (error: any) {
-    if (error instanceof MlValidationError) {
-      return res.status(400).json({
-        message: error.message,
-        missing: error.missing,
-        invalid: error.invalid,
-      });
-    }
-    console.error("Hypertension prediction error:", error);
-    return res.status(500).json({ message: "Failed to get hypertension ML prediction" });
+  } catch (error) {
+    return sendDbOrServerError(
+      res,
+      error,
+      "Failed to get hypertension ML prediction",
+      "Hypertension prediction error:"
+    );
   }
 }
 
@@ -270,7 +300,11 @@ export async function diabetesPrediction(req: AuthenticatedRequest, res: Respons
     if (patientId === "__FORBIDDEN__") {
       return res.status(403).json({ message: "Access denied for target patient" });
     }
-    if (patientId && req.authUser?.role !== "patient" && !resolveExistingPatientId(patientId)) {
+    if (
+      patientId &&
+      req.authUser?.role !== "patient" &&
+      !(await resolveExistingPatientId(patientId))
+    ) {
       return res.status(404).json({ message: "Target patient account not found" });
     }
 
@@ -300,7 +334,7 @@ export async function diabetesPrediction(req: AuthenticatedRequest, res: Respons
       () => predictDiabetesLocal(featurePayload)
     );
 
-    const savedRecord = persistPrediction(
+    const savedRecord = await persistPrediction(
       patientId,
       "diabetes",
       "Diabetes Risk Classifier",
@@ -313,19 +347,13 @@ export async function diabetesPrediction(req: AuthenticatedRequest, res: Respons
       prediction,
       savedRecord,
     });
-  } catch (error: any) {
-    if (error instanceof MlValidationError) {
-      return res.status(400).json({
-        message: error.message,
-        missing: error.missing,
-        invalid: error.invalid,
-      });
-    }
-    console.error("Diabetes ML prediction error:", error?.message || error);
-    return res.status(500).json({
-      message: "Failed to get diabetes ML prediction",
-      details: error?.message,
-    });
+  } catch (error) {
+    return sendDbOrServerError(
+      res,
+      error,
+      "Failed to get diabetes ML prediction",
+      "Diabetes ML prediction error:"
+    );
   }
 }
 
@@ -341,12 +369,16 @@ function makeClinicalConditionHandler(
       if (patientId === "__FORBIDDEN__") {
         return res.status(403).json({ message: "Access denied for target patient" });
       }
-      if (patientId && req.authUser?.role !== "patient" && !resolveExistingPatientId(patientId)) {
+      if (
+        patientId &&
+        req.authUser?.role !== "patient" &&
+        !(await resolveExistingPatientId(patientId))
+      ) {
         return res.status(404).json({ message: "Target patient account not found" });
       }
 
       const featurePayload = stripPatientId(req.body || {});
-      const { demographics, mlProfile } = loadPatientMlContext(patientId, conditionKey);
+      const { demographics, mlProfile } = await loadPatientMlContext(patientId, conditionKey);
       const pythonPayload = {
         ...featurePayload,
         demographics,
@@ -366,7 +398,7 @@ function makeClinicalConditionHandler(
         });
       }
 
-      const savedRecord = persistPrediction(
+      const savedRecord = await persistPrediction(
         patientId,
         conditionKey,
         prediction.model ? `${modelName} (${prediction.model})` : modelName,
@@ -379,16 +411,13 @@ function makeClinicalConditionHandler(
         prediction,
         savedRecord,
       });
-    } catch (error: any) {
-      if (error instanceof MlValidationError) {
-        return res.status(400).json({
-          message: error.message,
-          missing: error.missing,
-          invalid: error.invalid,
-        });
-      }
-      console.error(`${conditionKey} evaluation error:`, error);
-      return res.status(500).json({ message: `Failed to evaluate ${conditionKey} risk` });
+    } catch (error) {
+      return sendDbOrServerError(
+        res,
+        error,
+        `Failed to evaluate ${conditionKey} risk`,
+        `${conditionKey} evaluation error:`
+      );
     }
   };
 }
@@ -430,12 +459,16 @@ export async function evaluateRiskEndpoint(req: AuthenticatedRequest, res: Respo
     if (patientId === "__FORBIDDEN__") {
       return res.status(403).json({ message: "Access denied for target patient" });
     }
-    if (patientId && req.authUser?.role !== "patient" && !resolveExistingPatientId(patientId)) {
+    if (
+      patientId &&
+      req.authUser?.role !== "patient" &&
+      !(await resolveExistingPatientId(patientId))
+    ) {
       return res.status(404).json({ message: "Target patient account not found" });
     }
 
     const { condition = "general", readings = {}, demographics: reqDemo, save = false } = req.body || {};
-    const ctx = loadPatientMlContext(patientId, String(condition));
+    const ctx = await loadPatientMlContext(patientId, String(condition));
     const demographics = reqDemo || ctx.demographics;
 
     const evaluation = await evaluateHealthReading(
@@ -447,7 +480,7 @@ export async function evaluateRiskEndpoint(req: AuthenticatedRequest, res: Respo
 
     const savedRecord =
       save && patientId && evaluation.risk !== "Incomplete"
-        ? persistPrediction(
+        ? await persistPrediction(
             patientId,
             String(condition),
             evaluation.model
@@ -463,37 +496,36 @@ export async function evaluateRiskEndpoint(req: AuthenticatedRequest, res: Respo
       evaluation,
       savedRecord,
     });
-  } catch (error: any) {
-    if (error instanceof MlValidationError) {
-      return res.status(400).json({
-        message: error.message,
-        missing: error.missing,
-        invalid: error.invalid,
-      });
-    }
-    console.error("Unified risk evaluation error:", error);
-    return res.status(500).json({ message: "Failed to evaluate clinical risk" });
+  } catch (error) {
+    return sendDbOrServerError(
+      res,
+      error,
+      "Failed to evaluate clinical risk",
+      "Unified risk evaluation error:"
+    );
   }
 }
 
 export async function getMlPredictionHistory(req: AuthenticatedRequest, res: Response) {
   try {
     const { patientId } = req.params;
-    const db = getDb();
     const normalized = normalizePatientIdForQuery(patientId);
 
-    const rows = db
-      .prepare(
-        `SELECT * FROM ml_predictions
-         WHERE patient_id = ? OR patient_id = ?
-         ORDER BY created_at DESC`
-      )
-      .all(patientId, normalized);
+    const rows = await queryAll(
+      `SELECT * FROM public.ml_predictions
+       WHERE patient_id::text = $1 OR patient_id::text = $2
+       ORDER BY created_at DESC`,
+      [patientId, normalized]
+    );
 
     return res.json(rows.map(hydratePredictionRow));
   } catch (error) {
-    console.error("ML history fetch error:", error);
-    return res.status(500).json({ message: "Failed to fetch ML prediction history" });
+    return sendDbOrServerError(
+      res,
+      error,
+      "Failed to fetch ML prediction history",
+      "ML history fetch error:"
+    );
   }
 }
 

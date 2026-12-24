@@ -1,7 +1,31 @@
 import crypto from "crypto";
 import type { Response } from "express";
-import { getDb, normalizePatientIdForQuery } from "../config/db.js";
+import {
+  DatabaseNotConfiguredError,
+  normalizePatientIdForQuery,
+  query,
+  queryAll,
+  queryOne,
+  toIsoString,
+} from "../config/db.js";
 import { idsMatch, type AuthenticatedRequest } from "../middleware/auth.js";
+
+function sendDbError(res: Response, error: unknown, fallbackMessage: string, logLabel: string) {
+  if (error instanceof DatabaseNotConfiguredError) {
+    return res.status(503).json({ message: error.message, code: error.name });
+  }
+  console.error(logLabel, error);
+  return res.status(500).json({ message: fallbackMessage });
+}
+
+function hydrateAppointmentRow(row: any) {
+  if (!row) return row;
+  return {
+    ...row,
+    appointment_date: row.appointment_date ? toIsoString(row.appointment_date) : row.appointment_date,
+    created_at: row.created_at ? toIsoString(row.created_at) : row.created_at,
+  };
+}
 
 export async function createAppointment(req: AuthenticatedRequest, res: Response) {
   try {
@@ -18,16 +42,24 @@ export async function createAppointment(req: AuthenticatedRequest, res: Response
       });
     }
 
-    const db = getDb();
+    const parsedDate = new Date(String(appointmentDate));
+    if (Number.isNaN(parsedDate.getTime())) {
+      return res.status(400).json({
+        message: "Please provide a valid appointment date and time",
+      });
+    }
+
     const normPatient = normalizePatientIdForQuery(targetPatientId);
     const normDoctor = normalizePatientIdForQuery(String(doctorId));
 
-    const patientRow = db
-      .prepare("SELECT id FROM users WHERE id = ? AND role = 'patient' LIMIT 1")
-      .get(normPatient);
-    const doctorRow = db
-      .prepare("SELECT id FROM users WHERE id = ? AND role = 'doctor' LIMIT 1")
-      .get(normDoctor);
+    const patientRow = await queryOne<{ id: string }>(
+      "SELECT id FROM public.users WHERE id = $1 AND role = 'patient' LIMIT 1",
+      [normPatient]
+    );
+    const doctorRow = await queryOne<{ id: string }>(
+      "SELECT id FROM public.users WHERE id = $1 AND role = 'doctor' LIMIT 1",
+      [normDoctor]
+    );
     if (!patientRow || !doctorRow) {
       return res.status(404).json({ message: "Referenced patient or doctor account not found" });
     }
@@ -35,20 +67,19 @@ export async function createAppointment(req: AuthenticatedRequest, res: Response
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
 
-    db.prepare(
-      `INSERT INTO appointments (id, patient_id, doctor_id, appointment_date, reason, status, created_at)
-       VALUES (?, ?, ?, ?, ?, 'pending', ?)`
-    ).run(id, normPatient, normDoctor, String(appointmentDate), reason || null, now);
-
-    const created = db.prepare("SELECT * FROM appointments WHERE id = ?").get(id);
+    const created = await queryOne(
+      `INSERT INTO public.appointments (id, patient_id, doctor_id, appointment_date, reason, status, created_at)
+       VALUES ($1, $2, $3, $4, $5, 'pending', $6)
+       RETURNING *`,
+      [id, patientRow.id, doctorRow.id, parsedDate.toISOString(), reason ? String(reason).trim() : null, now]
+    );
 
     return res.status(201).json({
       message: "Appointment requested successfully",
-      appointment: created,
+      appointment: hydrateAppointmentRow(created),
     });
   } catch (error) {
-    console.error("Create appointment error:", error);
-    return res.status(500).json({ message: "Failed to create appointment" });
+    return sendDbError(res, error, "Failed to create appointment", "Create appointment error:");
   }
 }
 
@@ -56,23 +87,20 @@ export async function getPatientAppointments(req: AuthenticatedRequest, res: Res
   try {
     const { patientId } = req.params;
     const normalized = normalizePatientIdForQuery(patientId);
-    const db = getDb();
 
-    const rows = db
-      .prepare(
-        `SELECT a.id, a.appointment_date, a.reason, a.status, a.created_at,
-                u.name AS doctor_name, u.email AS doctor_email
-         FROM appointments a
-         JOIN users u ON a.doctor_id = u.id
-         WHERE a.patient_id = ? OR a.patient_id = ?
-         ORDER BY a.appointment_date DESC`
-      )
-      .all(patientId, normalized);
+    const rows = await queryAll(
+      `SELECT a.id, a.patient_id, a.doctor_id, a.appointment_date, a.reason, a.status, a.created_at,
+              u.name AS doctor_name, u.email AS doctor_email
+       FROM public.appointments a
+       JOIN public.users u ON a.doctor_id = u.id
+       WHERE a.patient_id::text = $1 OR a.patient_id::text = $2
+       ORDER BY a.appointment_date DESC`,
+      [patientId, normalized]
+    );
 
-    return res.json(rows);
+    return res.json(rows.map(hydrateAppointmentRow));
   } catch (error) {
-    console.error("Patient appointments error:", error);
-    return res.status(500).json({ message: "Failed to fetch appointments" });
+    return sendDbError(res, error, "Failed to fetch appointments", "Patient appointments error:");
   }
 }
 
@@ -86,23 +114,20 @@ export async function getDoctorAppointments(req: AuthenticatedRequest, res: Resp
       });
     }
     const normalized = normalizePatientIdForQuery(doctorId);
-    const db = getDb();
 
-    const rows = db
-      .prepare(
-        `SELECT a.id, a.appointment_date, a.reason, a.status, a.created_at,
-                u.name AS patient_name, u.email AS patient_email
-         FROM appointments a
-         JOIN users u ON a.patient_id = u.id
-         WHERE a.doctor_id = ? OR a.doctor_id = ?
-         ORDER BY a.appointment_date DESC`
-      )
-      .all(doctorId, normalized);
+    const rows = await queryAll(
+      `SELECT a.id, a.patient_id, a.doctor_id, a.appointment_date, a.reason, a.status, a.created_at,
+              u.name AS patient_name, u.email AS patient_email
+       FROM public.appointments a
+       JOIN public.users u ON a.patient_id = u.id
+       WHERE a.doctor_id::text = $1 OR a.doctor_id::text = $2
+       ORDER BY a.appointment_date DESC`,
+      [doctorId, normalized]
+    );
 
-    return res.json(rows);
+    return res.json(rows.map(hydrateAppointmentRow));
   } catch (error) {
-    console.error("Doctor appointments error:", error);
-    return res.status(500).json({ message: "Failed to fetch appointments" });
+    return sendDbError(res, error, "Failed to fetch appointments", "Doctor appointments error:");
   }
 }
 
@@ -117,10 +142,10 @@ export async function updateAppointmentStatus(req: AuthenticatedRequest, res: Re
       return res.status(400).json({ message: "Invalid appointment status" });
     }
 
-    const db = getDb();
-    const existing = db
-      .prepare("SELECT id, doctor_id FROM appointments WHERE id = ? LIMIT 1")
-      .get(appointmentId) as { id: string; doctor_id: string } | undefined;
+    const existing = await queryOne<{ id: string; doctor_id: string }>(
+      "SELECT id, doctor_id FROM public.appointments WHERE id = $1 LIMIT 1",
+      [appointmentId]
+    );
 
     if (!existing) {
       return res.status(404).json({ message: "Appointment not found" });
@@ -132,15 +157,16 @@ export async function updateAppointmentStatus(req: AuthenticatedRequest, res: Re
       });
     }
 
-    db.prepare("UPDATE appointments SET status = ? WHERE id = ?").run(status, appointmentId);
+    const updated = await queryOne(
+      "UPDATE public.appointments SET status = $1 WHERE id = $2 RETURNING *",
+      [status, appointmentId]
+    );
 
-    const updated = db.prepare("SELECT * FROM appointments WHERE id = ?").get(appointmentId);
     return res.json({
       message: "Appointment status updated",
-      appointment: updated,
+      appointment: hydrateAppointmentRow(updated),
     });
   } catch (error) {
-    console.error("Appointment status update error:", error);
-    return res.status(500).json({ message: "Failed to update appointment" });
+    return sendDbError(res, error, "Failed to update appointment", "Appointment status update error:");
   }
 }

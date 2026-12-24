@@ -172,27 +172,29 @@ async function ensurePythonMlService(): Promise<void> {
   }
 }
 
-function shutdownChildren() {
+async function shutdownChildren() {
   if (mlChild && !mlChild.killed) {
     mlChild.kill("SIGTERM");
     mlChild = null;
   }
-  closeDatabase();
+  await closeDatabase().catch(() => undefined);
 }
 
 process.on("SIGINT", () => {
-  shutdownChildren();
-  process.exit(0);
+  void shutdownChildren().finally(() => process.exit(0));
 });
 process.on("SIGTERM", () => {
-  shutdownChildren();
-  process.exit(0);
+  void shutdownChildren().finally(() => process.exit(0));
+});
+
+process.on("unhandledRejection", (reason) => {
+  console.error("[Server] Unhandled promise rejection:", reason);
+});
+process.on("uncaughtException", (err) => {
+  console.error("[Server] Uncaught exception:", err);
 });
 
 async function startUnifiedPreviewServer() {
-  await initializeDatabase();
-  await ensurePythonMlService();
-
   const app = createBackendApp();
 
   if (process.env.NODE_ENV !== "production") {
@@ -218,9 +220,27 @@ async function startUnifiedPreviewServer() {
       : process.env.NODE_ENV === "production"
       ? Number(process.env.PORT || 3000)
       : 3000;
+
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`FHIR Telehealth unified preview running at http://localhost:${PORT}`);
   });
+
+  // Connect to Supabase PostgreSQL and optional Python ML service without blocking port 3000
+  void (async () => {
+    try {
+      await initializeDatabase();
+    } catch (err) {
+      console.error("[Database] Background initialization error:", err);
+    }
+    try {
+      await ensurePythonMlService();
+    } catch (err) {
+      console.error("[ML Service] Background startup error:", err);
+    }
+  })();
 }
 
-startUnifiedPreviewServer();
+startUnifiedPreviewServer().catch((err) => {
+  console.error("[Server] Fatal startup error:", err);
+  process.exit(1);
+});

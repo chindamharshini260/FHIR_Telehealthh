@@ -1,7 +1,16 @@
 import bcrypt from "bcryptjs";
 import crypto from "crypto";
 import type { Request, Response } from "express";
-import { getDb, normalizePatientIdForQuery, runInTransaction } from "../config/db.js";
+import {
+  DatabaseNotConfiguredError,
+  isUniqueViolation,
+  normalizePatientIdForQuery,
+  query,
+  queryAll,
+  queryOne,
+  toIsoString,
+  withTransaction,
+} from "../config/db.js";
 import { getAdminEmail, getAdminPassword } from "../config/env.js";
 import {
   clearSessionCookie,
@@ -38,35 +47,35 @@ function timingSafeSecretEqual(supplied: string, expected: string): boolean {
   return crypto.timingSafeEqual(a, b);
 }
 
-function isUniqueConstraintError(error: unknown): boolean {
-  const code = (error as { code?: string } | null)?.code || "";
-  return code.startsWith("SQLITE_CONSTRAINT_UNIQUE") || code === "SQLITE_CONSTRAINT";
-}
-
 function hashResetCode(code: string): string {
   return crypto.createHash("sha256").update(code.trim()).digest("hex");
 }
 
-function getOnboardingCompleted(userId: string, role: UserRole): boolean {
+function sendDbError(res: Response, error: unknown, fallbackMessage: string, logLabel: string) {
+  if (error instanceof DatabaseNotConfiguredError) {
+    return res.status(503).json({ message: error.message, code: error.name });
+  }
+  console.error(logLabel, error);
+  return res.status(500).json({ message: fallbackMessage });
+}
+
+async function getOnboardingCompleted(userId: string, role: UserRole): Promise<boolean> {
   if (role !== "patient") return true;
-  const db = getDb();
   const normalizedId = normalizePatientIdForQuery(userId);
 
-  const prof = db
-    .prepare(
-      "SELECT onboarding_completed FROM patient_profiles WHERE patient_id = ? OR patient_id = ? LIMIT 1"
-    )
-    .get(userId, normalizedId) as { onboarding_completed?: number } | undefined;
+  const prof = await queryOne<{ onboarding_completed: boolean }>(
+    "SELECT onboarding_completed FROM public.patient_profiles WHERE patient_id::text = $1 OR patient_id::text = $2 LIMIT 1",
+    [userId, normalizedId]
+  );
 
-  if (prof !== undefined) {
+  if (prof !== null) {
     return Boolean(prof.onboarding_completed);
   }
 
-  const cond = db
-    .prepare(
-      "SELECT 1 AS ok FROM patient_conditions WHERE patient_id = ? OR patient_id = ? LIMIT 1"
-    )
-    .get(userId, normalizedId);
+  const cond = await queryOne<{ ok: number }>(
+    "SELECT 1 AS ok FROM public.patient_conditions WHERE patient_id::text = $1 OR patient_id::text = $2 LIMIT 1",
+    [userId, normalizedId]
+  );
 
   return Boolean(cond);
 }
@@ -111,10 +120,10 @@ export async function signup(req: Request, res: Response) {
       return res.status(400).json({ message: passwordError });
     }
 
-    const db = getDb();
-    const existing = db
-      .prepare("SELECT id FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1")
-      .get(cleanEmail);
+    const existing = await queryOne<{ id: string }>(
+      "SELECT id FROM public.users WHERE LOWER(email) = LOWER($1) LIMIT 1",
+      [cleanEmail]
+    );
     if (existing) {
       return res.status(409).json({ message: "Email already registered" });
     }
@@ -123,21 +132,19 @@ export async function signup(req: Request, res: Response) {
     const userId = crypto.randomUUID();
     const now = new Date().toISOString();
 
-    runInTransaction((txDb) => {
-      txDb
-        .prepare(
-          "INSERT INTO users (id, name, email, password_hash, role, created_at) VALUES (?, ?, ?, ?, 'patient', ?)"
-        )
-        .run(userId, cleanName, cleanEmail, passwordHash, now);
+    await withTransaction(async (client) => {
+      await client.query(
+        "INSERT INTO public.users (id, name, email, password_hash, role, created_at) VALUES ($1, $2, $3, $4, 'patient', $5)",
+        [userId, cleanName, cleanEmail, passwordHash, now]
+      );
 
-      txDb
-        .prepare(
-          `INSERT INTO patient_profiles (
-            patient_id, onboarding_completed, has_no_diagnosed_conditions, demographics, updated_at
-          ) VALUES (?, 0, 0, '{}', ?)
-          ON CONFLICT (patient_id) DO NOTHING`
-        )
-        .run(userId, now);
+      await client.query(
+        `INSERT INTO public.patient_profiles (
+          patient_id, onboarding_completed, has_no_diagnosed_conditions, demographics, updated_at
+        ) VALUES ($1, FALSE, FALSE, '{}'::jsonb, $2)
+        ON CONFLICT (patient_id) DO NOTHING`,
+        [userId, now]
+      );
     });
 
     const token = createAuthToken({
@@ -161,11 +168,10 @@ export async function signup(req: Request, res: Response) {
       token,
     });
   } catch (error) {
-    if (isUniqueConstraintError(error)) {
+    if (isUniqueViolation(error)) {
       return res.status(409).json({ message: "Email already registered" });
     }
-    console.error("Signup error:", error);
-    return res.status(500).json({ message: "Server error during signup" });
+    return sendDbError(res, error, "Server error during signup", "Signup error:");
   }
 }
 
@@ -223,10 +229,10 @@ export async function doctorSignup(req: Request, res: Response) {
       return res.status(400).json({ message: passwordError });
     }
 
-    const db = getDb();
-    const existing = db
-      .prepare("SELECT id FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1")
-      .get(cleanEmail);
+    const existing = await queryOne<{ id: string }>(
+      "SELECT id FROM public.users WHERE LOWER(email) = LOWER($1) LIMIT 1",
+      [cleanEmail]
+    );
     if (existing) {
       return res.status(409).json({ message: "Email already registered" });
     }
@@ -235,23 +241,21 @@ export async function doctorSignup(req: Request, res: Response) {
     const userId = crypto.randomUUID();
     const now = new Date().toISOString();
 
-    runInTransaction((txDb) => {
-      txDb
-        .prepare(
-          "INSERT INTO users (id, name, email, password_hash, role, created_at) VALUES (?, ?, ?, ?, 'doctor', ?)"
-        )
-        .run(userId, cleanName, cleanEmail, passwordHash, now);
+    await withTransaction(async (client) => {
+      await client.query(
+        "INSERT INTO public.users (id, name, email, password_hash, role, created_at) VALUES ($1, $2, $3, $4, 'doctor', $5)",
+        [userId, cleanName, cleanEmail, passwordHash, now]
+      );
 
-      txDb
-        .prepare(
-          `INSERT INTO doctor_profiles (doctor_id, specialty, license_number, updated_at)
-           VALUES (?, ?, ?, ?)
-           ON CONFLICT (doctor_id) DO UPDATE SET
-             specialty = excluded.specialty,
-             license_number = excluded.license_number,
-             updated_at = excluded.updated_at`
-        )
-        .run(userId, cleanSpecialty || null, cleanLicense || null, now);
+      await client.query(
+        `INSERT INTO public.doctor_profiles (doctor_id, specialty, license_number, updated_at)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (doctor_id) DO UPDATE SET
+           specialty = EXCLUDED.specialty,
+           license_number = EXCLUDED.license_number,
+           updated_at = EXCLUDED.updated_at`,
+        [userId, cleanSpecialty || null, cleanLicense || null, now]
+      );
     });
 
     const token = createAuthToken({
@@ -277,11 +281,15 @@ export async function doctorSignup(req: Request, res: Response) {
       token,
     });
   } catch (error) {
-    if (isUniqueConstraintError(error)) {
+    if (isUniqueViolation(error)) {
       return res.status(409).json({ message: "Email already registered" });
     }
-    console.error("Doctor signup error:", error);
-    return res.status(500).json({ message: "Server error during doctor registration" });
+    return sendDbError(
+      res,
+      error,
+      "Server error during doctor registration",
+      "Doctor signup error:"
+    );
   }
 }
 
@@ -308,14 +316,16 @@ export async function login(req: Request, res: Response) {
     }
 
     const cleanEmail = email.trim().toLowerCase();
-    const db = getDb();
-    const user = db
-      .prepare(
-        "SELECT id, name, email, password_hash, role FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1"
-      )
-      .get(cleanEmail) as
-      | { id: string; name: string; email: string; password_hash: string; role: string }
-      | undefined;
+    const user = await queryOne<{
+      id: string;
+      name: string;
+      email: string;
+      password_hash: string;
+      role: string;
+    }>(
+      "SELECT id, name, email, password_hash, role FROM public.users WHERE LOWER(email) = LOWER($1) LIMIT 1",
+      [cleanEmail]
+    );
 
     if (!user) {
       return res.status(401).json({ message: "Invalid email or password" });
@@ -346,7 +356,7 @@ export async function login(req: Request, res: Response) {
       });
     }
 
-    const onboardingCompleted = getOnboardingCompleted(user.id, role);
+    const onboardingCompleted = await getOnboardingCompleted(user.id, role);
     const sessionUser = {
       id: user.id,
       name: user.name,
@@ -363,18 +373,16 @@ export async function login(req: Request, res: Response) {
       token,
     });
   } catch (error) {
-    console.error("Login error:", error);
-    return res.status(500).json({ message: "Server error during login" });
+    return sendDbError(res, error, "Server error during login", "Login error:");
   }
 }
 
 export async function getAdminSetupStatus(_req: Request, res: Response) {
   try {
     const envConfigured = getAdminPassword().length > 0;
-    const db = getDb();
-    const admin = db
-      .prepare("SELECT id, password_hash FROM users WHERE role = 'admin' LIMIT 1")
-      .get() as { id: string; password_hash: string } | undefined;
+    const admin = await queryOne<{ id: string; password_hash: string }>(
+      "SELECT id, password_hash FROM public.users WHERE role = 'admin' LIMIT 1"
+    );
 
     const hasConfiguredHash = Boolean(
       admin && typeof admin.password_hash === "string" && admin.password_hash.startsWith("$2")
@@ -387,6 +395,14 @@ export async function getAdminSetupStatus(_req: Request, res: Response) {
       defaultEmail: setupRequired ? getAdminEmail() || "" : "",
     });
   } catch (error) {
+    if (error instanceof DatabaseNotConfiguredError) {
+      return res.status(503).json({
+        setupRequired: false,
+        envConfigured: getAdminPassword().length > 0,
+        databaseConfigured: false,
+        message: error.message,
+      });
+    }
     console.error("Admin setup status error:", error);
     return res.status(500).json({ message: "Unable to check administrator setup status" });
   }
@@ -427,10 +443,11 @@ export async function setupInitialAdmin(req: Request, res: Response) {
     const passwordHash = await bcrypt.hash(password, BCRYPT_ROUNDS);
     const now = new Date().toISOString();
 
-    const outcome = runInTransaction((txDb) => {
-      const existingAdmin = txDb
-        .prepare("SELECT id, password_hash FROM users WHERE role = 'admin' LIMIT 1")
-        .get() as { id: string; password_hash: string } | undefined;
+    const outcome = await withTransaction(async (client) => {
+      const existingRes = await client.query<{ id: string; password_hash: string }>(
+        "SELECT id, password_hash FROM public.users WHERE role = 'admin' LIMIT 1"
+      );
+      const existingAdmin = existingRes.rows[0];
 
       if (
         existingAdmin &&
@@ -440,27 +457,29 @@ export async function setupInitialAdmin(req: Request, res: Response) {
         return { status: "already_configured" as const };
       }
 
-      const collision = txDb
-        .prepare("SELECT id FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1")
-        .get(cleanEmail) as { id: string } | undefined;
+      const collisionRes = await client.query<{ id: string }>(
+        "SELECT id FROM public.users WHERE LOWER(email) = LOWER($1) LIMIT 1",
+        [cleanEmail]
+      );
+      const collision = collisionRes.rows[0];
 
       if (collision && (!existingAdmin || collision.id !== existingAdmin.id)) {
         return { status: "email_taken" as const };
       }
 
       if (existingAdmin) {
-        txDb
-          .prepare("UPDATE users SET name = ?, email = ?, password_hash = ? WHERE id = ?")
-          .run(cleanName, cleanEmail, passwordHash, existingAdmin.id);
+        await client.query(
+          "UPDATE public.users SET name = $1, email = $2, password_hash = $3 WHERE id = $4",
+          [cleanName, cleanEmail, passwordHash, existingAdmin.id]
+        );
         return { status: "ok" as const, id: existingAdmin.id };
       }
 
       const adminId = crypto.randomUUID();
-      txDb
-        .prepare(
-          "INSERT INTO users (id, name, email, password_hash, role, created_at) VALUES (?, ?, ?, ?, 'admin', ?)"
-        )
-        .run(adminId, cleanName, cleanEmail, passwordHash, now);
+      await client.query(
+        "INSERT INTO public.users (id, name, email, password_hash, role, created_at) VALUES ($1, $2, $3, $4, 'admin', $5)",
+        [adminId, cleanName, cleanEmail, passwordHash, now]
+      );
       return { status: "ok" as const, id: adminId };
     });
 
@@ -489,13 +508,17 @@ export async function setupInitialAdmin(req: Request, res: Response) {
       token,
     });
   } catch (error) {
-    if (isUniqueConstraintError(error)) {
+    if (isUniqueViolation(error)) {
       return res.status(409).json({
         message: "Administrator account is already configured or email is already in use.",
       });
     }
-    console.error("Initial admin setup error:", error);
-    return res.status(500).json({ message: "Unable to complete administrator setup" });
+    return sendDbError(
+      res,
+      error,
+      "Unable to complete administrator setup",
+      "Initial admin setup error:"
+    );
   }
 }
 
@@ -524,10 +547,10 @@ export async function changePassword(req: AuthenticatedRequest, res: Response) {
       });
     }
 
-    const db = getDb();
-    const user = db
-      .prepare("SELECT id, email, password_hash FROM users WHERE id = ? LIMIT 1")
-      .get(req.authUser.id) as { id: string; email: string; password_hash: string } | undefined;
+    const user = await queryOne<{ id: string; email: string; password_hash: string }>(
+      "SELECT id, email, password_hash FROM public.users WHERE id = $1 LIMIT 1",
+      [req.authUser.id]
+    );
 
     if (!user) {
       return res.status(401).json({ message: "Account not found" });
@@ -541,15 +564,19 @@ export async function changePassword(req: AuthenticatedRequest, res: Response) {
     }
 
     const nextHash = await bcrypt.hash(newPassword as string, BCRYPT_ROUNDS);
-    runInTransaction((txDb) => {
-      txDb.prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(nextHash, user.id);
-      txDb.prepare("DELETE FROM password_resets WHERE LOWER(email) = LOWER(?)").run(user.email);
+    await withTransaction(async (client) => {
+      await client.query("UPDATE public.users SET password_hash = $1 WHERE id = $2", [
+        nextHash,
+        user.id,
+      ]);
+      await client.query("DELETE FROM public.password_resets WHERE LOWER(email) = LOWER($1)", [
+        user.email,
+      ]);
     });
 
     return res.json({ message: "Password updated successfully." });
   } catch (error) {
-    console.error("Change password error:", error);
-    return res.status(500).json({ message: "Unable to update password" });
+    return sendDbError(res, error, "Unable to update password", "Change password error:");
   }
 }
 
@@ -557,18 +584,20 @@ export async function getMe(req: AuthenticatedRequest, res: Response) {
   if (!req.authUser) {
     return res.status(401).json({ message: "Not authenticated" });
   }
-
-  const onboardingCompleted = getOnboardingCompleted(req.authUser.id, req.authUser.role);
-
-  return res.json({
-    user: {
-      id: req.authUser.id,
-      name: req.authUser.name,
-      email: req.authUser.email,
-      role: req.authUser.role,
-    },
-    onboardingCompleted,
-  });
+  try {
+    const onboardingCompleted = await getOnboardingCompleted(req.authUser.id, req.authUser.role);
+    return res.json({
+      user: {
+        id: req.authUser.id,
+        name: req.authUser.name,
+        email: req.authUser.email,
+        role: req.authUser.role,
+      },
+      onboardingCompleted,
+    });
+  } catch (error) {
+    return sendDbError(res, error, "Unable to load session profile", "getMe error:");
+  }
 }
 
 export function logout(req: Request, res: Response) {
@@ -584,26 +613,26 @@ export async function requestPasswordReset(req: Request, res: Response) {
       return res.status(400).json({ message: "Please enter a valid email address" });
     }
 
-    const db = getDb();
-    const user = db
-      .prepare("SELECT id, role FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1")
-      .get(cleanEmail) as { id: string; role: string } | undefined;
+    const user = await queryOne<{ id: string; role: string }>(
+      "SELECT id, role FROM public.users WHERE LOWER(email) = LOWER($1) LIMIT 1",
+      [cleanEmail]
+    );
 
-    // Never issue self-service reset codes for administrator accounts, and never expose codes in HTTP responses.
     if (user && resolveEffectiveRole(user.role) !== "admin") {
       const code = String(crypto.randomInt(100000, 1000000));
       const codeHash = hashResetCode(code);
       const expiresAt = Date.now() + 15 * 60 * 1000;
       const now = new Date().toISOString();
 
-      db.prepare(
-        `INSERT INTO password_resets (email, code_hash, expires_at, created_at)
-         VALUES (?, ?, ?, ?)
+      await query(
+        `INSERT INTO public.password_resets (email, code_hash, expires_at, created_at)
+         VALUES ($1, $2, $3, $4)
          ON CONFLICT (email) DO UPDATE SET
-           code_hash = excluded.code_hash,
-           expires_at = excluded.expires_at,
-           created_at = excluded.created_at`
-      ).run(cleanEmail, codeHash, expiresAt, now);
+           code_hash = EXCLUDED.code_hash,
+           expires_at = EXCLUDED.expires_at,
+           created_at = EXCLUDED.created_at`,
+        [cleanEmail, codeHash, expiresAt, now]
+      );
     }
 
     return res.json({
@@ -611,8 +640,7 @@ export async function requestPasswordReset(req: Request, res: Response) {
         "If an eligible account matches that email and email delivery is configured, a verification code has been issued. Otherwise, contact an administrator to reset your password.",
     });
   } catch (error) {
-    console.error("Forgot password error:", error);
-    return res.status(500).json({ message: "Unable to initiate password reset" });
+    return sendDbError(res, error, "Unable to initiate password reset", "Forgot password error:");
   }
 }
 
@@ -643,22 +671,24 @@ export async function resetPassword(req: Request, res: Response) {
       return res.status(400).json({ message: passwordError });
     }
 
-    const db = getDb();
-    const user = db
-      .prepare("SELECT id, role FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1")
-      .get(cleanEmail) as { id: string; role: string } | undefined;
+    const user = await queryOne<{ id: string; role: string }>(
+      "SELECT id, role FROM public.users WHERE LOWER(email) = LOWER($1) LIMIT 1",
+      [cleanEmail]
+    );
 
     if (!user || resolveEffectiveRole(user.role) === "admin") {
       return res.status(400).json({ message: "Verification code is invalid or has expired" });
     }
 
-    const entry = db
-      .prepare("SELECT email, code_hash, expires_at FROM password_resets WHERE email = ? LIMIT 1")
-      .get(cleanEmail) as { email: string; code_hash: string; expires_at: number } | undefined;
+    const entry = await queryOne<{ email: string; code_hash: string; expires_at: string | number }>(
+      "SELECT email, code_hash, expires_at FROM public.password_resets WHERE email = $1 LIMIT 1",
+      [cleanEmail]
+    );
 
-    if (!entry || Date.now() > entry.expires_at) {
+    const expiresAtNum = entry ? Number(entry.expires_at) : 0;
+    if (!entry || Date.now() > expiresAtNum) {
       if (entry) {
-        db.prepare("DELETE FROM password_resets WHERE email = ?").run(cleanEmail);
+        await query("DELETE FROM public.password_resets WHERE email = $1", [cleanEmail]);
       }
       return res.status(400).json({ message: "Verification code is invalid or has expired" });
     }
@@ -666,40 +696,51 @@ export async function resetPassword(req: Request, res: Response) {
     const supplied = Buffer.from(hashResetCode(resetCode));
     const expected = Buffer.from(entry.code_hash);
     if (supplied.length !== expected.length || !crypto.timingSafeEqual(supplied, expected)) {
-      // Invalidate the code on mismatch to prevent brute-force guessing
-      db.prepare("DELETE FROM password_resets WHERE email = ?").run(cleanEmail);
+      await query("DELETE FROM public.password_resets WHERE email = $1", [cleanEmail]);
       return res.status(400).json({ message: "Verification code is invalid or has expired" });
     }
 
     const passwordHash = await bcrypt.hash(newPassword, BCRYPT_ROUNDS);
 
-    runInTransaction((txDb) => {
-      txDb.prepare("DELETE FROM password_resets WHERE email = ?").run(cleanEmail);
-      txDb.prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(passwordHash, user.id);
+    await withTransaction(async (client) => {
+      await client.query("DELETE FROM public.password_resets WHERE email = $1", [cleanEmail]);
+      await client.query("UPDATE public.users SET password_hash = $1 WHERE id = $2", [
+        passwordHash,
+        user.id,
+      ]);
     });
 
     return res.json({ message: "Password updated successfully. You can now sign in." });
   } catch (error) {
-    console.error("Password reset error:", error);
-    return res.status(500).json({ message: "Unable to reset password" });
+    return sendDbError(res, error, "Unable to reset password", "Password reset error:");
   }
 }
 
 export async function listDoctors(_req: Request, res: Response) {
   try {
-    const db = getDb();
-    const doctors = db
-      .prepare(
-        `SELECT u.id, u.name, u.email, dp.specialty
-         FROM users u
-         LEFT JOIN doctor_profiles dp ON dp.doctor_id = u.id
-         WHERE u.role = 'doctor'
-         ORDER BY u.name ASC`
-      )
-      .all();
-    return res.json(doctors);
+    const doctors = await queryAll<{
+      id: string;
+      name: string;
+      email: string;
+      specialty: string | null;
+      created_at: Date | string;
+    }>(
+      `SELECT u.id, u.name, u.email, dp.specialty, u.created_at
+       FROM public.users u
+       LEFT JOIN public.doctor_profiles dp ON dp.doctor_id = u.id
+       WHERE u.role = 'doctor'
+       ORDER BY u.name ASC`
+    );
+    return res.json(
+      doctors.map((d) => ({
+        id: d.id,
+        name: d.name,
+        email: d.email,
+        specialty: d.specialty,
+        created_at: toIsoString(d.created_at),
+      }))
+    );
   } catch (error) {
-    console.error("Error fetching doctors:", error);
-    return res.status(500).json({ message: "Failed to fetch doctors" });
+    return sendDbError(res, error, "Failed to fetch doctors", "Error fetching doctors:");
   }
 }

@@ -8,6 +8,7 @@
     "preview": "vite preview --config frontend/vite.config.ts",
     "start": "tsx server.ts",
     "migrate:pg-to-sqlite": "tsx backend/src/scripts/migratePgToSqlite.ts",
+    "migrate:sqlite-to-supabase": "tsx backend/src/scripts/migrateSqliteToSupabase.ts",
     "admin:reset-password": "tsx backend/src/scripts/resetAdminPassword.ts",
     "lint": "npm --prefix frontend run lint && npm --prefix backend run lint"
   },
@@ -15,8 +16,10 @@
     "better-sqlite3"
   ],
   "dependencies": {
+    "@supabase/supabase-js": "^2.121.0",
     "@tailwindcss/vite": "^4.3.5",
     "@types/better-sqlite3": "^9.6.0",
+    "@types/pg": "^8.23.1",
     "axios": "^1.20.0",
     "bcryptjs": "^3.0.2",
     "better-sqlite3": "^13.2.0",
@@ -24,6 +27,7 @@
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
     "lucide-react": "^1.88.0",
+    "pg": "^8.23.1",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "react-router-dom": "^7.1.5",

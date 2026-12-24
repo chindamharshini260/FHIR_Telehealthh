@@ -1,12 +1,15 @@
 import crypto from "crypto";
 import type { Response } from "express";
 import {
-  getDb,
+  DatabaseNotConfiguredError,
   normalizePatientIdForQuery,
   parseJsonColumn,
-  runInTransaction,
+  queryAll,
+  queryOne,
+  toIsoString,
+  withTransaction,
 } from "../config/db.js";
-import { idsMatch, type AuthenticatedRequest } from "../middleware/auth.js";
+import type { AuthenticatedRequest } from "../middleware/auth.js";
 import type {
   PatientCondition,
   PatientDemographics,
@@ -26,6 +29,14 @@ const CANONICAL_CONDITIONS: Record<string, string> = {
   thyroid: "thyroid",
   other: "other",
 };
+
+function sendDbError(res: Response, error: unknown, fallbackMessage: string, logLabel: string) {
+  if (error instanceof DatabaseNotConfiguredError) {
+    return res.status(503).json({ message: error.message, code: error.name });
+  }
+  console.error(logLabel, error);
+  return res.status(500).json({ message: fallbackMessage });
+}
 
 function normalizeConditionKey(raw: string): string | null {
   const key = raw.trim().toLowerCase();
@@ -51,7 +62,7 @@ function hydrateProfileRow(row: any, fallbackPatientId: string): PatientProfile 
     has_no_diagnosed_conditions: Boolean(row.has_no_diagnosed_conditions),
     demographics: parseJsonColumn<PatientDemographics>(row.demographics, {}),
     general_notes: row.general_notes ?? null,
-    updated_at: String(row.updated_at || new Date().toISOString()),
+    updated_at: row.updated_at ? toIsoString(row.updated_at) : new Date().toISOString(),
   };
 }
 
@@ -60,63 +71,62 @@ function hydrateConditionRow(row: any): PatientCondition {
     ...row,
     ml_profile: parseJsonColumn(row.ml_profile, null),
     condition_details: parseJsonColumn(row.condition_details, null),
+    verified_at: row.verified_at ? toIsoString(row.verified_at) : null,
+    created_at: row.created_at ? toIsoString(row.created_at) : row.created_at,
   };
 }
 
-function fetchPatientConditions(patientId: string): PatientCondition[] {
-  const db = getDb();
+async function fetchPatientConditions(patientId: string): Promise<PatientCondition[]> {
   const normalized = normalizePatientIdForQuery(patientId);
-  const rows = db
-    .prepare(
-      `SELECT id, patient_id, condition, ml_profile, source, verification_status,
-              condition_details, diagnosed_notes, verified_by, verified_at, created_at
-       FROM patient_conditions
-       WHERE patient_id = ? OR patient_id = ?
-       ORDER BY created_at ASC`
-    )
-    .all(patientId, normalized);
+  const rows = await queryAll(
+    `SELECT id, patient_id, condition, ml_profile, source, verification_status,
+            condition_details, diagnosed_notes, verified_by, verified_at, created_at
+     FROM public.patient_conditions
+     WHERE patient_id::text = $1 OR patient_id::text = $2
+     ORDER BY created_at ASC`,
+    [patientId, normalized]
+  );
   return rows.map(hydrateConditionRow);
 }
 
-function fetchPatientProfileRow(patientId: string): PatientProfile {
-  const db = getDb();
+async function fetchPatientProfileRow(patientId: string): Promise<PatientProfile> {
   const normalized = normalizePatientIdForQuery(patientId);
-  const row = db
-    .prepare(
-      `SELECT patient_id, onboarding_completed, has_no_diagnosed_conditions, demographics, general_notes, updated_at
-       FROM patient_profiles
-       WHERE patient_id = ? OR patient_id = ?
-       LIMIT 1`
-    )
-    .get(patientId, normalized);
+  const row = await queryOne(
+    `SELECT patient_id, onboarding_completed, has_no_diagnosed_conditions, demographics, general_notes, updated_at
+     FROM public.patient_profiles
+     WHERE patient_id::text = $1 OR patient_id::text = $2
+     LIMIT 1`,
+    [patientId, normalized]
+  );
   return hydrateProfileRow(row, normalized);
 }
 
 export async function getMyProfile(req: AuthenticatedRequest, res: Response) {
   try {
     const patientId = req.authUser!.id;
-    const profile = fetchPatientProfileRow(patientId);
-    const conditions = fetchPatientConditions(patientId);
+    const [profile, conditions] = await Promise.all([
+      fetchPatientProfileRow(patientId),
+      fetchPatientConditions(patientId),
+    ]);
     return res.json({ profile, conditions });
   } catch (error) {
-    console.error("getMyProfile error:", error);
-    return res.status(500).json({ message: "Failed to load patient profile" });
+    return sendDbError(res, error, "Failed to load patient profile", "getMyProfile error:");
   }
 }
 
 export async function getPatientProfileById(req: AuthenticatedRequest, res: Response) {
   try {
     const { patientId } = req.params;
-    const db = getDb();
     const normalized = normalizePatientIdForQuery(patientId);
 
-    const profile = fetchPatientProfileRow(patientId);
-    const conditions = fetchPatientConditions(patientId);
-    const patientInfo =
-      (db
-        .prepare("SELECT id, name, email FROM users WHERE id = ? OR id = ? LIMIT 1")
-        .get(patientId, normalized) as { id: string; name: string; email: string } | undefined) ||
-      null;
+    const [profile, conditions, patientInfo] = await Promise.all([
+      fetchPatientProfileRow(patientId),
+      fetchPatientConditions(patientId),
+      queryOne<{ id: string; name: string; email: string }>(
+        "SELECT id, name, email FROM public.users WHERE (id::text = $1 OR id::text = $2) AND role = 'patient' LIMIT 1",
+        [patientId, normalized]
+      ),
+    ]);
 
     return res.json({
       patient: patientInfo,
@@ -124,8 +134,12 @@ export async function getPatientProfileById(req: AuthenticatedRequest, res: Resp
       conditions,
     });
   } catch (error) {
-    console.error("getPatientProfileById error:", error);
-    return res.status(500).json({ message: "Failed to load patient profile" });
+    return sendDbError(
+      res,
+      error,
+      "Failed to load patient profile",
+      "getPatientProfileById error:"
+    );
   }
 }
 
@@ -137,11 +151,11 @@ export async function savePatientProfile(req: AuthenticatedRequest, res: Respons
         ? requester.id
         : String(req.body.patientId || requester.id);
 
-    const db = getDb();
     const normalizedTarget = normalizePatientIdForQuery(rawTargetId);
-    const patientUser = db
-      .prepare("SELECT id FROM users WHERE id = ? OR id = ? LIMIT 1")
-      .get(rawTargetId, normalizedTarget) as { id: string } | undefined;
+    const patientUser = await queryOne<{ id: string }>(
+      "SELECT id FROM public.users WHERE (id::text = $1 OR id::text = $2) AND role = 'patient' LIMIT 1",
+      [rawTargetId, normalizedTarget]
+    );
 
     if (!patientUser) {
       return res.status(404).json({ message: "Target patient account not found" });
@@ -233,7 +247,6 @@ export async function savePatientProfile(req: AuthenticatedRequest, res: Respons
       readings: Record<string, string | number>;
     }> = Array.isArray(req.body.initialReadings) ? req.body.initialReadings : [];
 
-    // Evaluate all initial readings asynchronously before opening the synchronous SQLite transaction
     const evaluatedInitials: Array<{
       condKey: string;
       cleanReadings: Record<string, string>;
@@ -261,132 +274,169 @@ export async function savePatientProfile(req: AuthenticatedRequest, res: Respons
     const now = new Date().toISOString();
     const desiredKeys = new Set(Array.from(deduped.keys()));
 
-    const savedProfileRow = runInTransaction((txDb) => {
-      txDb
-        .prepare(
-          `INSERT INTO patient_profiles (
-            patient_id, onboarding_completed, has_no_diagnosed_conditions, demographics, general_notes, updated_at
-          ) VALUES (?, 1, ?, ?, ?, ?)
-          ON CONFLICT (patient_id) DO UPDATE SET
-            onboarding_completed = 1,
-            has_no_diagnosed_conditions = excluded.has_no_diagnosed_conditions,
-            demographics = excluded.demographics,
-            general_notes = excluded.general_notes,
-            updated_at = excluded.updated_at`
-        )
-        .run(
+    const savedProfileRow = await withTransaction(async (client) => {
+      const profRes = await client.query(
+        `INSERT INTO public.patient_profiles (
+          patient_id, onboarding_completed, has_no_diagnosed_conditions, demographics, general_notes, updated_at
+        ) VALUES ($1, TRUE, $2, $3::jsonb, $4, $5)
+        ON CONFLICT (patient_id) DO UPDATE SET
+          onboarding_completed = TRUE,
+          has_no_diagnosed_conditions = EXCLUDED.has_no_diagnosed_conditions,
+          demographics = EXCLUDED.demographics,
+          general_notes = EXCLUDED.general_notes,
+          updated_at = EXCLUDED.updated_at
+        RETURNING *`,
+        [
           targetPatientId,
-          hasNoDiagnosedConditions ? 1 : 0,
+          hasNoDiagnosedConditions,
           JSON.stringify(demographics),
           generalNotes,
-          now
-        );
+          now,
+        ]
+      );
 
-      const existingConds = txDb
-        .prepare(
-          "SELECT id, condition, verification_status FROM patient_conditions WHERE patient_id = ?"
-        )
-        .all(targetPatientId) as Array<{
+      const existingCondsRes = await client.query<{
         id: string;
         condition: string;
         verification_status: string;
-      }>;
+      }>(
+        "SELECT id, condition, verification_status FROM public.patient_conditions WHERE patient_id = $1",
+        [targetPatientId]
+      );
 
-      for (const existing of existingConds) {
+      for (const existing of existingCondsRes.rows) {
         if (
           !desiredKeys.has(String(existing.condition).toLowerCase()) &&
           existing.verification_status !== "doctor_verified"
         ) {
-          txDb.prepare("DELETE FROM patient_conditions WHERE id = ?").run(existing.id);
+          await client.query("DELETE FROM public.patient_conditions WHERE id = $1", [existing.id]);
         }
       }
 
       if (hasNoDiagnosedConditions) {
-        txDb
-          .prepare(
-            "DELETE FROM patient_conditions WHERE patient_id = ? AND verification_status != 'doctor_verified'"
-          )
-          .run(targetPatientId);
-      } else {
-        const upsertCond = txDb.prepare(
-          `INSERT INTO patient_conditions (
-            id, patient_id, condition, source, verification_status, condition_details, diagnosed_notes, created_at
-          ) VALUES (?, ?, ?, 'patient_reported', 'patient_reported', ?, ?, ?)
-          ON CONFLICT (patient_id, condition) DO UPDATE SET
-            condition_details = excluded.condition_details,
-            diagnosed_notes = COALESCE(excluded.diagnosed_notes, patient_conditions.diagnosed_notes)`
+        await client.query(
+          "DELETE FROM public.patient_conditions WHERE patient_id = $1 AND verification_status != 'doctor_verified'",
+          [targetPatientId]
         );
+      } else {
         for (const item of deduped.values()) {
-          upsertCond.run(
-            crypto.randomUUID(),
-            targetPatientId,
-            item.condition,
-            JSON.stringify(item.details || {}),
-            item.notes,
-            now
+          await client.query(
+            `INSERT INTO public.patient_conditions (
+              id, patient_id, condition, source, verification_status, condition_details, diagnosed_notes, created_at
+            ) VALUES ($1, $2, $3, 'patient_reported', 'patient_reported', $4::jsonb, $5, $6)
+            ON CONFLICT (patient_id, condition) DO UPDATE SET
+              condition_details = EXCLUDED.condition_details,
+              diagnosed_notes = COALESCE(EXCLUDED.diagnosed_notes, public.patient_conditions.diagnosed_notes)`,
+            [
+              crypto.randomUUID(),
+              targetPatientId,
+              item.condition,
+              JSON.stringify(item.details || {}),
+              item.notes,
+              now,
+            ]
           );
         }
       }
 
-      const insertReading = txDb.prepare(
-        `INSERT INTO health_readings (
-          id, patient_id, condition, readings, risk_level, risk_summary, missing_fields, evaluation_source, recorded_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      );
-      const insertObs = txDb.prepare(
-        `INSERT INTO fhir_observations (id, patient_id, resource_type, fhir_resource, created_at)
-         VALUES (?, ?, ?, ?, ?)`
-      );
-
       for (const item of evaluatedInitials) {
         const missingFields =
           "missingFields" in item.evalRes ? JSON.stringify(item.evalRes.missingFields) : null;
-        insertReading.run(
-          `reading-${crypto.randomUUID().slice(0, 8)}`,
-          targetPatientId,
-          item.condKey,
-          JSON.stringify(item.cleanReadings),
-          item.evalRes.risk,
-          item.evalRes.message || null,
-          missingFields,
-          item.evalRes.source,
-          now
+        await client.query(
+          `INSERT INTO public.health_readings (
+            id, patient_id, condition, readings, risk_level, risk_summary, missing_fields, evaluation_source, recorded_at
+          ) VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7::jsonb, $8, $9)`,
+          [
+            crypto.randomUUID(),
+            targetPatientId,
+            item.condKey,
+            JSON.stringify(item.cleanReadings),
+            item.evalRes.risk,
+            item.evalRes.message || null,
+            missingFields,
+            item.evalRes.source,
+            now,
+          ]
         );
 
         if (item.cleanReadings.systolic && item.cleanReadings.diastolic) {
           const bpObservation = {
             resourceType: "Observation",
             status: "final",
-            code: { text: "Blood Pressure" },
-            subject: { reference: `Patient/${targetPatientId}` },
-            component: [
+            category: [
               {
-                code: { text: "Systolic BP" },
-                valueQuantity: { value: Number(item.cleanReadings.systolic), unit: "mmHg" },
-              },
-              {
-                code: { text: "Diastolic BP" },
-                valueQuantity: { value: Number(item.cleanReadings.diastolic), unit: "mmHg" },
+                coding: [
+                  {
+                    system: "http://terminology.hl7.org/CodeSystem/observation-category",
+                    code: "vital-signs",
+                    display: "Vital Signs",
+                  },
+                ],
               },
             ],
+            code: {
+              coding: [
+                {
+                  system: "http://loinc.org",
+                  code: "85354-9",
+                  display: "Blood pressure panel with all children optional",
+                },
+              ],
+              text: "Blood Pressure",
+            },
+            subject: { reference: `Patient/${targetPatientId}` },
             effectiveDateTime: now,
+            component: [
+              {
+                code: {
+                  coding: [
+                    {
+                      system: "http://loinc.org",
+                      code: "8480-6",
+                      display: "Systolic blood pressure",
+                    },
+                  ],
+                  text: "Systolic BP",
+                },
+                valueQuantity: {
+                  value: Number(item.cleanReadings.systolic),
+                  unit: "mmHg",
+                  system: "http://unitsofmeasure.org",
+                  code: "mm[Hg]",
+                },
+              },
+              {
+                code: {
+                  coding: [
+                    {
+                      system: "http://loinc.org",
+                      code: "8462-4",
+                      display: "Diastolic blood pressure",
+                    },
+                  ],
+                  text: "Diastolic BP",
+                },
+                valueQuantity: {
+                  value: Number(item.cleanReadings.diastolic),
+                  unit: "mmHg",
+                  system: "http://unitsofmeasure.org",
+                  code: "mm[Hg]",
+                },
+              },
+            ],
           };
-          insertObs.run(
-            crypto.randomUUID(),
-            targetPatientId,
-            "Observation",
-            JSON.stringify(bpObservation),
-            now
+          await client.query(
+            `INSERT INTO public.fhir_observations (id, patient_id, resource_type, fhir_resource, created_at)
+             VALUES ($1, $2, 'Observation', $3::jsonb, $4)`,
+            [crypto.randomUUID(), targetPatientId, JSON.stringify(bpObservation), now]
           );
         }
       }
 
-      return txDb
-        .prepare("SELECT * FROM patient_profiles WHERE patient_id = ? LIMIT 1")
-        .get(targetPatientId);
+      return profRes.rows[0];
     });
 
-    const updatedConditions = fetchPatientConditions(targetPatientId);
+    const updatedConditions = await fetchPatientConditions(targetPatientId);
     return res.json({
       message: "Patient health profile saved successfully",
       onboardingCompleted: true,
@@ -394,52 +444,70 @@ export async function savePatientProfile(req: AuthenticatedRequest, res: Respons
       conditions: updatedConditions,
     });
   } catch (error) {
-    console.error("savePatientProfile error:", error);
-    return res.status(500).json({ message: "Failed to save patient profile" });
+    return sendDbError(
+      res,
+      error,
+      "Failed to save patient profile",
+      "savePatientProfile error:"
+    );
   }
 }
 
 export async function listDoctorPatients(_req: AuthenticatedRequest, res: Response) {
   try {
-    const db = getDb();
-    const usersRows = db
-      .prepare("SELECT id, name, email, created_at FROM users WHERE role = 'patient' ORDER BY created_at DESC")
-      .all() as Array<{ id: string; name: string; email: string }>;
-    const profilesRows = db.prepare("SELECT * FROM patient_profiles").all();
-    const condsRows = db.prepare("SELECT * FROM patient_conditions ORDER BY created_at ASC").all();
-    const readingsRows = db
-      .prepare("SELECT * FROM health_readings ORDER BY recorded_at DESC")
-      .all();
+    const [usersRows, profilesRows, condsRows, readingsRows] = await Promise.all([
+      queryAll<{ id: string; name: string; email: string }>(
+        "SELECT id, name, email, created_at FROM public.users WHERE role = 'patient' ORDER BY created_at DESC"
+      ),
+      queryAll<any>("SELECT * FROM public.patient_profiles"),
+      queryAll<any>("SELECT * FROM public.patient_conditions ORDER BY created_at ASC"),
+      queryAll<any>("SELECT * FROM public.health_readings ORDER BY recorded_at DESC"),
+    ]);
 
-    const patients = usersRows.map((u) => {
-      const uid = String(u.id);
-      const profRow = profilesRows.find((p: any) => idsMatch(String(p.patient_id), uid));
-      const profile = hydrateProfileRow(profRow, uid);
-      const conditions = condsRows
-        .filter((c: any) => idsMatch(String(c.patient_id), uid))
-        .map(hydrateConditionRow);
-      const patReadings = readingsRows
-        .filter((r: any) => idsMatch(String(r.patient_id), uid))
-        .map((r: any) => ({
+    const profileMap = new Map<string, any>();
+    for (const p of profilesRows) {
+      profileMap.set(normalizePatientIdForQuery(String(p.patient_id)), p);
+    }
+
+    const condMap = new Map<string, PatientCondition[]>();
+    for (const c of condsRows) {
+      const key = normalizePatientIdForQuery(String(c.patient_id));
+      const list = condMap.get(key) || [];
+      list.push(hydrateConditionRow(c));
+      condMap.set(key, list);
+    }
+
+    const readingCountMap = new Map<string, number>();
+    const latestReadingMap = new Map<string, any>();
+    for (const r of readingsRows) {
+      const key = normalizePatientIdForQuery(String(r.patient_id));
+      readingCountMap.set(key, (readingCountMap.get(key) || 0) + 1);
+      if (!latestReadingMap.has(key)) {
+        latestReadingMap.set(key, {
           ...r,
           readings: parseJsonColumn(r.readings, {}),
           missing_fields: parseJsonColumn(r.missing_fields, null),
-        }));
+          recorded_at: r.recorded_at ? toIsoString(r.recorded_at) : r.recorded_at,
+        });
+      }
+    }
 
+    const patients = usersRows.map((u) => {
+      const uid = String(u.id);
+      const normKey = normalizePatientIdForQuery(uid);
       return {
         id: uid,
         name: u.name,
         email: u.email,
-        profile,
-        conditions,
-        readingCount: patReadings.length,
-        latestReading: patReadings[0] || null,
+        profile: hydrateProfileRow(profileMap.get(normKey), uid),
+        conditions: condMap.get(normKey) || [],
+        readingCount: readingCountMap.get(normKey) || 0,
+        latestReading: latestReadingMap.get(normKey) || null,
       };
     });
 
     return res.json(patients);
   } catch (error) {
-    console.error("listDoctorPatients error:", error);
-    return res.status(500).json({ message: "Failed to fetch patients" });
+    return sendDbError(res, error, "Failed to fetch patients", "listDoctorPatients error:");
   }
 }
