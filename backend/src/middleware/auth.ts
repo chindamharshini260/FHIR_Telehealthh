@@ -146,9 +146,10 @@ export function attachRequestRole(req: AuthenticatedRequest, _res: Response, nex
     if (verified) {
       req.authUser = verified;
       req.authViaCookieOnly = false;
-      next();
-      return;
     }
+    // Never fall back to a cookie session when an explicit Bearer header was supplied
+    next();
+    return;
   }
 
   const cookies = parseCookies(req.headers.cookie);

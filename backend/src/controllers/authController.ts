@@ -169,15 +169,142 @@ export async function signup(req: Request, res: Response) {
   }
 }
 
+export async function doctorSignup(req: Request, res: Response) {
+  try {
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    const { name, email, password, role, specialty, licenseNumber } = body;
+
+    if (role !== undefined && role !== null && String(role).trim() !== "") {
+      if (typeof role !== "string" || role.trim().toLowerCase() !== "doctor") {
+        return res.status(403).json({
+          message:
+            "Doctor registration creates a doctor account only. Role cannot be modified.",
+        });
+      }
+    }
+
+    if (typeof name !== "string" || typeof email !== "string" || typeof password !== "string") {
+      return res.status(400).json({
+        message: "Name, email, and password are required",
+      });
+    }
+
+    const cleanName = name.trim();
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanSpecialty = typeof specialty === "string" ? specialty.trim() : "";
+    const cleanLicense = typeof licenseNumber === "string" ? licenseNumber.trim() : "";
+
+    if (cleanName.length < 2 || cleanName.length > 120) {
+      return res.status(400).json({
+        message: "Full name must be between 2 and 120 characters",
+      });
+    }
+
+    if (!isValidEmail(cleanEmail)) {
+      return res.status(400).json({
+        message: "Please enter a valid email address",
+      });
+    }
+
+    if (cleanSpecialty.length > 100) {
+      return res.status(400).json({
+        message: "Specialty must be 100 characters or fewer",
+      });
+    }
+
+    if (cleanLicense.length > 64) {
+      return res.status(400).json({
+        message: "Medical license number must be 64 characters or fewer",
+      });
+    }
+
+    const passwordError = validatePassword(password);
+    if (passwordError) {
+      return res.status(400).json({ message: passwordError });
+    }
+
+    const db = getDb();
+    const existing = db
+      .prepare("SELECT id FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1")
+      .get(cleanEmail);
+    if (existing) {
+      return res.status(409).json({ message: "Email already registered" });
+    }
+
+    const passwordHash = await bcrypt.hash(password, BCRYPT_ROUNDS);
+    const userId = crypto.randomUUID();
+    const now = new Date().toISOString();
+
+    runInTransaction((txDb) => {
+      txDb
+        .prepare(
+          "INSERT INTO users (id, name, email, password_hash, role, created_at) VALUES (?, ?, ?, ?, 'doctor', ?)"
+        )
+        .run(userId, cleanName, cleanEmail, passwordHash, now);
+
+      txDb
+        .prepare(
+          `INSERT INTO doctor_profiles (doctor_id, specialty, license_number, updated_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT (doctor_id) DO UPDATE SET
+             specialty = excluded.specialty,
+             license_number = excluded.license_number,
+             updated_at = excluded.updated_at`
+        )
+        .run(userId, cleanSpecialty || null, cleanLicense || null, now);
+    });
+
+    const token = createAuthToken({
+      id: userId,
+      name: cleanName,
+      email: cleanEmail,
+      role: "doctor",
+    });
+    setSessionCookie(req, res, token);
+
+    return res.status(201).json({
+      message: "Doctor account created successfully",
+      user: {
+        id: userId,
+        name: cleanName,
+        email: cleanEmail,
+        role: "doctor",
+        specialty: cleanSpecialty || null,
+        license_number: cleanLicense || null,
+        created_at: now,
+      },
+      onboardingCompleted: true,
+      token,
+    });
+  } catch (error) {
+    if (isUniqueConstraintError(error)) {
+      return res.status(409).json({ message: "Email already registered" });
+    }
+    console.error("Doctor signup error:", error);
+    return res.status(500).json({ message: "Server error during doctor registration" });
+  }
+}
+
 export async function login(req: Request, res: Response) {
   try {
     const body = req.body && typeof req.body === "object" ? req.body : {};
-    const { email, password } = body;
+    const { email, password, expectedRole } = body;
 
     if (typeof email !== "string" || typeof password !== "string" || !email.trim() || !password) {
       return res.status(400).json({
         message: "Email and password are required",
       });
+    }
+
+    const normalizedExpected =
+      typeof expectedRole === "string" ? expectedRole.trim().toLowerCase() : "";
+    if (
+      normalizedExpected &&
+      normalizedExpected !== "patient" &&
+      normalizedExpected !== "doctor" &&
+      normalizedExpected !== "admin"
+    ) {
+      return res.status(400).json({ message: "Invalid portal role specified" });
     }
 
     const cleanEmail = email.trim().toLowerCase();
@@ -208,6 +335,15 @@ export async function login(req: Request, res: Response) {
 
     if (!match) {
       return res.status(401).json({ message: "Invalid email or password" });
+    }
+
+    if (normalizedExpected && role !== normalizedExpected) {
+      const roleDisplay =
+        role === "admin" ? "Administrator" : role === "doctor" ? "Doctor" : "Patient";
+      return res.status(403).json({
+        message: `This account is registered as ${role === "admin" ? "an" : "a"} ${roleDisplay}. Please sign in through the ${roleDisplay} portal.`,
+        actualRole: role,
+      });
     }
 
     const onboardingCompleted = getOnboardingCompleted(user.id, role);
@@ -553,7 +689,13 @@ export async function listDoctors(_req: Request, res: Response) {
   try {
     const db = getDb();
     const doctors = db
-      .prepare("SELECT id, name, email FROM users WHERE role = 'doctor' ORDER BY name ASC")
+      .prepare(
+        `SELECT u.id, u.name, u.email, dp.specialty
+         FROM users u
+         LEFT JOIN doctor_profiles dp ON dp.doctor_id = u.id
+         WHERE u.role = 'doctor'
+         ORDER BY u.name ASC`
+      )
       .all();
     return res.json(doctors);
   } catch (error) {

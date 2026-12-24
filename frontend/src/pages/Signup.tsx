@@ -1,24 +1,38 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
-import { Link, useNavigate } from "react-router-dom";
-import { ArrowLeft, Eye, EyeOff, Lock, Mail, User } from "lucide-react";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
+import { ArrowLeft, BadgeCheck, Eye, EyeOff, Lock, Mail, Stethoscope, User } from "lucide-react";
 import { BrandLogo } from "../components/BrandLogo";
 import { useAuth } from "../context/AuthContext";
 import { useToast } from "../context/ToastContext";
 import { apiFetch, parseJsonResponse } from "../services/api";
 
-function Signup() {
+interface SignupProps {
+  defaultRole?: "patient" | "doctor";
+}
+
+function Signup({ defaultRole }: SignupProps) {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const { setSession } = useAuth();
   const { showToast } = useToast();
 
+  const roleParam = (searchParams.get("role") || defaultRole || "patient").toLowerCase().trim();
+  const isDoctor = roleParam === "doctor";
+
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
+  const [specialty, setSpecialty] = useState("");
+  const [licenseNumber, setLicenseNumber] = useState("");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
+
+  useEffect(() => {
+    setErrorMessage("");
+  }, [isDoctor]);
 
   const handleSignup = async (e: FormEvent) => {
     e.preventDefault();
@@ -26,9 +40,11 @@ function Signup() {
 
     const cleanName = name.trim();
     const cleanEmail = email.trim();
+    const cleanSpecialty = specialty.trim();
+    const cleanLicense = licenseNumber.trim();
 
     if (!cleanName || !cleanEmail || !password || !confirmPassword) {
-      setErrorMessage("Please fill in all fields.");
+      setErrorMessage("Please fill in all required fields.");
       return;
     }
 
@@ -39,6 +55,16 @@ function Signup() {
 
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
       setErrorMessage("Please enter a valid email address.");
+      return;
+    }
+
+    if (isDoctor && cleanSpecialty.length > 100) {
+      setErrorMessage("Specialty must be 100 characters or fewer.");
+      return;
+    }
+
+    if (isDoctor && cleanLicense.length > 64) {
+      setErrorMessage("Medical license number must be 64 characters or fewer.");
       return;
     }
 
@@ -54,10 +80,25 @@ function Signup() {
 
     setSubmitting(true);
     try {
-      const response = await apiFetch("/api/auth/signup", {
+      const endpoint = isDoctor ? "/api/auth/doctor/signup" : "/api/auth/signup";
+      const payload = isDoctor
+        ? {
+            name: cleanName,
+            email: cleanEmail,
+            password,
+            specialty: cleanSpecialty || undefined,
+            licenseNumber: cleanLicense || undefined,
+          }
+        : {
+            name: cleanName,
+            email: cleanEmail,
+            password,
+          };
+
+      const response = await apiFetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: name.trim(), email: email.trim(), password }),
+        body: JSON.stringify(payload),
       });
 
       const data = await parseJsonResponse(response);
@@ -67,13 +108,41 @@ function Signup() {
         return;
       }
 
+      const returnedRole = String(data.user?.role || "").toLowerCase().trim();
+      const expectedRole = isDoctor ? "doctor" : "patient";
+
       if (data.user) {
-        setSession(data.user, data.token || null, Boolean(data.onboardingCompleted));
-        showToast("Account created. Complete your health profile to personalize your portal.", "success");
-        navigate("/onboarding");
+        if (returnedRole !== expectedRole) {
+          setErrorMessage(
+            `Unexpected role (${returnedRole || "unknown"}) returned by server. Please sign in manually.`
+          );
+          return;
+        }
+
+        if (isDoctor) {
+          setSession({ ...data.user, role: "doctor" }, data.token || null, true);
+          showToast("Doctor account created. Welcome to your clinical workspace.", "success");
+          navigate("/doctor", { replace: true });
+        } else {
+          setSession(
+            { ...data.user, role: "patient" },
+            data.token || null,
+            Boolean(data.onboardingCompleted)
+          );
+          showToast(
+            "Account created. Complete your health profile to personalize your portal.",
+            "success"
+          );
+          navigate("/onboarding", { replace: true });
+        }
       } else {
-        showToast("Patient account created. You can now sign in.", "success");
-        navigate("/login?role=patient");
+        showToast(
+          isDoctor
+            ? "Doctor account created. You can now sign in."
+            : "Patient account created. You can now sign in.",
+          "success"
+        );
+        navigate(isDoctor ? "/login?role=doctor" : "/login?role=patient", { replace: true });
       }
     } catch (error) {
       console.error(error);
@@ -97,7 +166,7 @@ function Signup() {
 
           <button
             type="button"
-            onClick={() => navigate("/login")}
+            onClick={() => navigate(isDoctor ? "/login?role=doctor" : "/login?role=patient")}
             className="inline-flex items-center gap-1.5 text-sm font-medium text-[#64748B] hover:text-[#163B65] transition-colors whitespace-nowrap"
           >
             <ArrowLeft className="h-4 w-4" />
@@ -110,11 +179,15 @@ function Signup() {
         <div className="w-full max-w-md bg-white rounded-2xl border border-[#E2E8F0] p-8 shadow-sm">
           <div>
             <p className="text-xs font-semibold uppercase tracking-wider text-[#0D9488]">
-              Patient Registration
+              {isDoctor ? "Doctor Registration" : "Patient Registration"}
             </p>
-            <h1 className="mt-1.5 text-2xl font-bold text-[#163B65]">Create your account</h1>
+            <h1 className="mt-1.5 text-2xl font-bold text-[#163B65]">
+              {isDoctor ? "Create doctor account" : "Create your account"}
+            </h1>
             <p className="mt-1 text-sm text-[#64748B]">
-              Start logging daily vitals and connecting with your care team. Self-registration creates a Patient account; doctor accounts are created only by an administrator.
+              {isDoctor
+                ? "Register with your clinician details to manage patients, risk assessments, appointments, and lab orders."
+                : "Start logging daily vitals and connecting with your care team. Register below to create your patient account."}
             </p>
           </div>
 
@@ -128,7 +201,7 @@ function Signup() {
                 <input
                   id="signup-name"
                   type="text"
-                  placeholder="Alex Morgan"
+                  placeholder={isDoctor ? "Dr. Sarah Smith" : "Alex Morgan"}
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   className="w-full rounded-lg border border-[#E2E8F0] bg-white pl-10 pr-3.5 py-2.5 text-sm text-[#1E293B] focus:outline-none focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/15"
@@ -145,13 +218,59 @@ function Signup() {
                 <input
                   id="signup-email"
                   type="email"
-                  placeholder="patient@example.com"
+                  autoComplete="email"
+                  placeholder={isDoctor ? "doctor@hospital.org" : "patient@example.com"}
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   className="w-full rounded-lg border border-[#E2E8F0] bg-white pl-10 pr-3.5 py-2.5 text-sm text-[#1E293B] focus:outline-none focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/15"
                 />
               </div>
             </div>
+
+            {isDoctor && (
+              <>
+                <div>
+                  <label
+                    htmlFor="signup-specialty"
+                    className="block text-sm font-medium text-[#1E293B] mb-1.5"
+                  >
+                    Specialty <span className="text-xs font-normal text-[#64748B]">(optional)</span>
+                  </label>
+                  <div className="relative">
+                    <Stethoscope className="h-4 w-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      id="signup-specialty"
+                      type="text"
+                      placeholder="e.g., Cardiology, Internal Medicine"
+                      value={specialty}
+                      onChange={(e) => setSpecialty(e.target.value)}
+                      className="w-full rounded-lg border border-[#E2E8F0] bg-white pl-10 pr-3.5 py-2.5 text-sm text-[#1E293B] focus:outline-none focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/15"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="signup-license"
+                    className="block text-sm font-medium text-[#1E293B] mb-1.5"
+                  >
+                    Medical License Number{" "}
+                    <span className="text-xs font-normal text-[#64748B]">(optional)</span>
+                  </label>
+                  <div className="relative">
+                    <BadgeCheck className="h-4 w-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      id="signup-license"
+                      type="text"
+                      placeholder="e.g., MED-123456"
+                      value={licenseNumber}
+                      onChange={(e) => setLicenseNumber(e.target.value)}
+                      className="w-full rounded-lg border border-[#E2E8F0] bg-white pl-10 pr-3.5 py-2.5 text-sm text-[#1E293B] focus:outline-none focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/15"
+                    />
+                  </div>
+                </div>
+              </>
+            )}
 
             <div>
               <label htmlFor="signup-password" className="block text-sm font-medium text-[#1E293B] mb-1.5">
@@ -162,6 +281,7 @@ function Signup() {
                 <input
                   id="signup-password"
                   type={showPassword ? "text" : "password"}
+                  autoComplete="new-password"
                   placeholder="Create a password (min 8 chars)"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
@@ -187,6 +307,7 @@ function Signup() {
                 <input
                   id="signup-confirm"
                   type={showPassword ? "text" : "password"}
+                  autoComplete="new-password"
                   placeholder="Confirm your password"
                   value={confirmPassword}
                   onChange={(e) => setConfirmPassword(e.target.value)}
@@ -209,14 +330,18 @@ function Signup() {
               disabled={submitting}
               className="w-full rounded-lg bg-[#2563EB] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-60 transition-colors"
             >
-              {submitting ? "Creating Account..." : "Create Patient Account"}
+              {submitting
+                ? "Creating Account..."
+                : isDoctor
+                ? "Create Doctor Account"
+                : "Create Patient Account"}
             </button>
           </form>
 
           <div className="mt-6 pt-5 border-t border-[#E2E8F0] flex items-center justify-between text-sm">
             <span className="text-[#64748B]">Already registered?</span>
             <Link
-              to="/login?role=patient"
+              to={isDoctor ? "/login?role=doctor" : "/login?role=patient"}
               className="font-semibold text-[#2563EB] hover:text-[#1D4ED8]"
             >
               Sign In

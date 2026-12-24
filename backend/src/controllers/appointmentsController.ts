@@ -1,7 +1,7 @@
 import crypto from "crypto";
 import type { Response } from "express";
 import { getDb, normalizePatientIdForQuery } from "../config/db.js";
-import type { AuthenticatedRequest } from "../middleware/auth.js";
+import { idsMatch, type AuthenticatedRequest } from "../middleware/auth.js";
 
 export async function createAppointment(req: AuthenticatedRequest, res: Response) {
   try {
@@ -22,8 +22,12 @@ export async function createAppointment(req: AuthenticatedRequest, res: Response
     const normPatient = normalizePatientIdForQuery(targetPatientId);
     const normDoctor = normalizePatientIdForQuery(String(doctorId));
 
-    const patientRow = db.prepare("SELECT id FROM users WHERE id = ? LIMIT 1").get(normPatient);
-    const doctorRow = db.prepare("SELECT id FROM users WHERE id = ? LIMIT 1").get(normDoctor);
+    const patientRow = db
+      .prepare("SELECT id FROM users WHERE id = ? AND role = 'patient' LIMIT 1")
+      .get(normPatient);
+    const doctorRow = db
+      .prepare("SELECT id FROM users WHERE id = ? AND role = 'doctor' LIMIT 1")
+      .get(normDoctor);
     if (!patientRow || !doctorRow) {
       return res.status(404).json({ message: "Referenced patient or doctor account not found" });
     }
@@ -74,7 +78,13 @@ export async function getPatientAppointments(req: AuthenticatedRequest, res: Res
 
 export async function getDoctorAppointments(req: AuthenticatedRequest, res: Response) {
   try {
+    const requester = req.authUser!;
     const { doctorId } = req.params;
+    if (requester.role === "doctor" && !idsMatch(requester.id, doctorId)) {
+      return res.status(403).json({
+        message: "Access denied: cannot view another doctor's appointments",
+      });
+    }
     const normalized = normalizePatientIdForQuery(doctorId);
     const db = getDb();
 
@@ -98,6 +108,7 @@ export async function getDoctorAppointments(req: AuthenticatedRequest, res: Resp
 
 export async function updateAppointmentStatus(req: AuthenticatedRequest, res: Response) {
   try {
+    const requester = req.authUser!;
     const { appointmentId } = req.params;
     const { status } = req.body;
 
@@ -107,13 +118,21 @@ export async function updateAppointmentStatus(req: AuthenticatedRequest, res: Re
     }
 
     const db = getDb();
-    const result = db
-      .prepare("UPDATE appointments SET status = ? WHERE id = ?")
-      .run(status, appointmentId);
+    const existing = db
+      .prepare("SELECT id, doctor_id FROM appointments WHERE id = ? LIMIT 1")
+      .get(appointmentId) as { id: string; doctor_id: string } | undefined;
 
-    if (result.changes === 0) {
+    if (!existing) {
       return res.status(404).json({ message: "Appointment not found" });
     }
+
+    if (requester.role === "doctor" && !idsMatch(requester.id, existing.doctor_id)) {
+      return res.status(403).json({
+        message: "Access denied: cannot modify another doctor's appointment",
+      });
+    }
+
+    db.prepare("UPDATE appointments SET status = ? WHERE id = ?").run(status, appointmentId);
 
     const updated = db.prepare("SELECT * FROM appointments WHERE id = ?").get(appointmentId);
     return res.json({

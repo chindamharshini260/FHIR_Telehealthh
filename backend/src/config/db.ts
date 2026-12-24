@@ -576,6 +576,13 @@ export async function initializeDatabase(): Promise<Database.Database> {
       updated_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS doctor_profiles (
+      doctor_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      specialty TEXT,
+      license_number TEXT,
+      updated_at TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS patient_conditions (
       id TEXT PRIMARY KEY,
       patient_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,

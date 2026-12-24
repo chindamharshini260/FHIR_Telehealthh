@@ -383,7 +383,8 @@ export function getRoleHomeRoute(
   const normalized = (role || "").toLowerCase().trim();
   if (normalized === "doctor") return "/doctor";
   if (normalized === "admin") return "/admin";
-  return onboardingCompleted ? "/dashboard" : "/onboarding";
+  if (normalized === "patient") return onboardingCompleted ? "/dashboard" : "/onboarding";
+  return "/login";
 }
 
 export interface MlReadinessCheck {

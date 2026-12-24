@@ -1,6 +1,7 @@
 import { Router } from "express";
 import {
   changePassword,
+  doctorSignup,
   getAdminSetupStatus,
   getMe,
   listDoctors,
@@ -19,6 +20,7 @@ const resetLimiter = createRateLimiter("auth-reset", 60_000, 15);
 const setupLimiter = createRateLimiter("admin-setup", 60_000, 10);
 
 router.post("/auth/signup", authLimiter, signup);
+router.post("/auth/doctor/signup", authLimiter, doctorSignup);
 router.post("/auth/login", authLimiter, login);
 router.post("/auth/logout", logout);
 router.get("/auth/me", requireAuth, getMe);

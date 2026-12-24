@@ -1,6 +1,7 @@
-import { BrowserRouter, Route, Routes } from "react-router-dom";
+import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { AuthProvider } from "./context/AuthContext";
 import { ToastProvider } from "./context/ToastContext";
+import { ProtectedRoute } from "./components/ProtectedRoute";
 
 import LandingPage from "./pages/LandingPage";
 import Login from "./pages/Login";
@@ -26,22 +27,96 @@ function App() {
             <Route path="/" element={<LandingPage />} />
             <Route path="/login" element={<Login />} />
             <Route path="/signup" element={<Signup />} />
+            <Route path="/doctor/signup" element={<Signup defaultRole="doctor" />} />
 
             {/* Patient Onboarding & Personalized Portal */}
-            <Route path="/onboarding" element={<PatientOnboarding />} />
-            <Route path="/dashboard" element={<Dashboard />} />
-            <Route path="/monitoring" element={<HealthMonitoring />} />
-            <Route path="/conditions" element={<Conditions />} />
-            <Route path="/history" element={<HealthHistory />} />
-            <Route path="/trends" element={<HealthTrends />} />
-            <Route path="/appointments" element={<Appointments />} />
+            <Route
+              path="/onboarding"
+              element={
+                <ProtectedRoute allowedRoles={["patient"]}>
+                  <PatientOnboarding />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/dashboard"
+              element={
+                <ProtectedRoute allowedRoles={["patient"]}>
+                  <Dashboard />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/monitoring"
+              element={
+                <ProtectedRoute allowedRoles={["patient"]}>
+                  <HealthMonitoring />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/conditions"
+              element={
+                <ProtectedRoute allowedRoles={["patient"]}>
+                  <Conditions />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/history"
+              element={
+                <ProtectedRoute allowedRoles={["patient"]}>
+                  <HealthHistory />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/trends"
+              element={
+                <ProtectedRoute allowedRoles={["patient"]}>
+                  <HealthTrends />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/appointments"
+              element={
+                <ProtectedRoute allowedRoles={["patient"]}>
+                  <Appointments />
+                </ProtectedRoute>
+              }
+            />
 
             {/* Doctor Portal */}
-            <Route path="/doctor" element={<DoctorDashboard />} />
-            <Route path="/doctor/appointments" element={<DoctorAppointments />} />
+            <Route
+              path="/doctor"
+              element={
+                <ProtectedRoute allowedRoles={["doctor"]}>
+                  <DoctorDashboard />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/doctor/appointments"
+              element={
+                <ProtectedRoute allowedRoles={["doctor"]}>
+                  <DoctorAppointments />
+                </ProtectedRoute>
+              }
+            />
 
             {/* Admin Portal */}
-            <Route path="/admin" element={<AdminDashboard />} />
+            <Route
+              path="/admin"
+              element={
+                <ProtectedRoute allowedRoles={["admin"]}>
+                  <AdminDashboard />
+                </ProtectedRoute>
+              }
+            />
+
+            {/* Fallback for unknown paths */}
+            <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
         </BrowserRouter>
       </ToastProvider>

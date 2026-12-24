@@ -144,6 +144,20 @@ export async function deletePatientCondition(req: AuthenticatedRequest, res: Res
     const { condition } = req.params;
     const normPatient = normalizePatientIdForQuery(targetPatientId);
     const db = getDb();
+    if (requester.role === "patient") {
+      const existing = db
+        .prepare(
+          "SELECT verification_status FROM patient_conditions WHERE (patient_id = ? OR patient_id = ?) AND LOWER(condition) = LOWER(?) LIMIT 1"
+        )
+        .get(targetPatientId, normPatient, condition) as
+        | { verification_status?: string }
+        | undefined;
+      if (existing?.verification_status === "doctor_verified") {
+        return res.status(403).json({
+          message: "Doctor-verified conditions cannot be removed by a patient.",
+        });
+      }
+    }
 
     db.prepare(
       "DELETE FROM patient_conditions WHERE (patient_id = ? OR patient_id = ?) AND LOWER(condition) = LOWER(?)"

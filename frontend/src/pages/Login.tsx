@@ -14,10 +14,12 @@ const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 function Login() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
-  const { setSession } = useAuth();
+  const { user: currentUser, onboardingCompleted: currentOnboardingCompleted, authLoading, setSession, logout } = useAuth();
   const { showToast } = useToast();
 
   const portalHint = (searchParams.get("role") || "").toLowerCase().trim();
+  const isKnownPortal =
+    portalHint === "patient" || portalHint === "doctor" || portalHint === "admin";
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -103,12 +105,30 @@ function Login() {
 
   const subtitleText =
     portalHint === "doctor"
-      ? "Sign in with your administrator-issued clinician credentials."
+      ? "Sign in with your clinician credentials to manage patients and assessments."
       : portalHint === "admin"
       ? "Sign in to manage clinician accounts and platform access."
       : portalHint === "patient"
       ? "Enter your credentials to view vitals, risk insights, and appointments."
       : "Enter your credentials to access your healthcare dashboard.";
+
+  useEffect(() => {
+    if (authLoading || !currentUser) return;
+    const activeRole = (currentUser.role || "").toLowerCase().trim();
+    if (!isKnownPortal || activeRole === portalHint) {
+      const target = getRoleHomeRoute(activeRole, currentOnboardingCompleted);
+      if (target !== "/login") {
+        navigate(target, { replace: true });
+      }
+    }
+  }, [authLoading, currentUser, currentOnboardingCompleted, isKnownPortal, portalHint, navigate]);
+
+  const activeRoleLabel =
+    currentUser?.role === "admin"
+      ? "Administrator"
+      : currentUser?.role === "doctor"
+      ? "Doctor"
+      : "Patient";
 
   const handleLogin = async (e: FormEvent) => {
     e.preventDefault();
@@ -121,10 +141,18 @@ function Login() {
 
     setSubmitting(true);
     try {
+      const payload: { email: string; password: string; expectedRole?: string } = {
+        email: email.trim(),
+        password,
+      };
+      if (isKnownPortal) {
+        payload.expectedRole = portalHint;
+      }
+
       const response = await apiFetch("/api/auth/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: email.trim(), password }),
+        body: JSON.stringify(payload),
       });
 
       const data = await parseJsonResponse(response);
@@ -134,12 +162,38 @@ function Login() {
         return;
       }
 
+      const returnedRole = String(data.user?.role || "").toLowerCase().trim();
+      if (returnedRole !== "patient" && returnedRole !== "doctor" && returnedRole !== "admin") {
+        setErrorMessage("Received an invalid account role from the server. Please contact support.");
+        return;
+      }
+
+      if (isKnownPortal && returnedRole !== portalHint) {
+        const display =
+          returnedRole === "admin"
+            ? "Administrator"
+            : returnedRole === "doctor"
+            ? "Doctor"
+            : "Patient";
+        setErrorMessage(
+          `This account is registered as ${returnedRole === "admin" ? "an" : "a"} ${display}. Please sign in through the ${display} portal.`
+        );
+        return;
+      }
+
       const onboardingCompleted =
-        data.onboardingCompleted !== undefined ? Boolean(data.onboardingCompleted) : true;
-      setSession(data.user, data.token || null, onboardingCompleted);
+        returnedRole === "patient"
+          ? Boolean(data.onboardingCompleted)
+          : true;
+
+      setSession(
+        { ...data.user, role: returnedRole },
+        data.token || null,
+        onboardingCompleted
+      );
 
       showToast(`Signed in as ${data.user.name}`, "success");
-      navigate(getRoleHomeRoute(data.user?.role, onboardingCompleted));
+      navigate(getRoleHomeRoute(returnedRole, onboardingCompleted), { replace: true });
     } catch (error) {
       console.error(error);
       setErrorMessage("Unable to connect to authentication server.");
@@ -477,6 +531,37 @@ function Login() {
               </>
             ) : !forgotMode ? (
               <>
+                {currentUser && isKnownPortal && currentUser.role !== portalHint && (
+                  <div className="mb-5 rounded-xl border border-[#BFDBFE] bg-[#EFF6FF] p-3.5 text-xs text-[#163B65] space-y-2">
+                    <p className="leading-relaxed">
+                      You are currently signed in as <strong>{currentUser.name}</strong> ({activeRoleLabel}). Sign out first or enter credentials below to switch accounts.
+                    </p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          navigate(getRoleHomeRoute(currentUser.role, currentOnboardingCompleted), {
+                            replace: true,
+                          })
+                        }
+                        className="rounded-lg bg-white border border-[#BFDBFE] px-3 py-1.5 font-semibold text-[#163B65] hover:bg-[#F8FAFC]"
+                      >
+                        Go to {activeRoleLabel} Dashboard
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await logout();
+                          showToast("Signed out.", "info");
+                        }}
+                        className="rounded-lg bg-[#2563EB] px-3 py-1.5 font-semibold text-white hover:bg-[#1D4ED8]"
+                      >
+                        Sign Out
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 <div>
                   <h2 className="text-2xl font-bold text-[#163B65]">{headingText}</h2>
                   <p className="mt-1 text-sm text-[#64748B]">{subtitleText}</p>
@@ -571,20 +656,16 @@ function Login() {
                   </button>
                 </form>
 
-                {portalHint === "doctor" && (
-                  <p className="mt-4 text-xs text-[#64748B] leading-relaxed">
-                    Doctor accounts are created only by a platform administrator. Contact your administrator if you need clinician access.
-                  </p>
-                )}
-
                 {portalHint !== "admin" ? (
                   <div className="mt-6 pt-6 border-t border-[#E2E8F0] flex items-center justify-between gap-4 text-sm">
-                    <span className="text-[#64748B]">New patient?</span>
+                    <span className="text-[#64748B]">
+                      {portalHint === "doctor" ? "New doctor?" : "New patient?"}
+                    </span>
                     <Link
-                      to="/signup"
+                      to={portalHint === "doctor" ? "/signup?role=doctor" : "/signup"}
                       className="font-semibold text-[#2563EB] hover:text-[#1D4ED8]"
                     >
-                      Create Patient Account
+                      {portalHint === "doctor" ? "Create Doctor Account" : "Create Patient Account"}
                     </Link>
                   </div>
                 ) : (

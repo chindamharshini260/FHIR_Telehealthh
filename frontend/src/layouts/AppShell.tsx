@@ -44,21 +44,24 @@ export function AppShell({ title, subtitle, action, children }: AppShellProps) {
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const notifRef = useRef<HTMLDivElement | null>(null);
 
-  const role = (user?.role || "patient").toLowerCase().trim();
+  const role = (user?.role || "").toLowerCase().trim();
 
   useEffect(() => {
     if (authLoading) return;
     if (!user) {
-      navigate("/");
+      navigate("/login", { replace: true });
       return;
     }
     if (role === "patient" && !onboardingCompleted && location.pathname !== "/onboarding") {
-      navigate("/onboarding");
+      navigate("/onboarding", { replace: true });
     }
   }, [authLoading, user, role, onboardingCompleted, location.pathname, navigate]);
 
   useEffect(() => {
-    if (!user?.id) return;
+    if (!user?.id) {
+      setNotifications([]);
+      return;
+    }
     let active = true;
     apiFetch("/api/notifications")
       .then((res) => (res.ok ? parseJsonResponse(res) : []))
@@ -93,25 +96,30 @@ export function AppShell({ title, subtitle, action, children }: AppShellProps) {
       ? [
           { label: "Platform Overview", path: "/admin", icon: ShieldCheck },
         ]
-      : [
+      : role === "patient"
+      ? [
           { label: "Dashboard", path: "/dashboard", icon: LayoutDashboard },
           { label: "Health Monitoring", path: "/monitoring", icon: HeartPulse },
           { label: "Health Profile", path: "/conditions", icon: Activity },
           { label: "Health History", path: "/history", icon: ClipboardList },
           { label: "Health Trends", path: "/trends", icon: TrendingUp },
           { label: "Appointments", path: "/appointments", icon: Calendar },
-        ];
+        ]
+      : [];
 
   const roleLabel =
     role === "doctor"
       ? "Doctor"
       : role === "admin"
       ? "Administrator"
-      : "Patient";
+      : role === "patient"
+      ? "Patient"
+      : "";
 
   const handleLogout = async () => {
+    setNotifications([]);
     await logout();
-    navigate("/");
+    navigate("/", { replace: true });
   };
 
   const renderNavList = (onItemClick?: () => void) => (
